@@ -161,6 +161,7 @@ def test_reward_global_first_touch_and_obstacles():
     env.drones[0].pos = np.array([0.0, 0.0])
     env.drones[1].pos = np.array([0.1, 0.0])
 
+    env._process_target_completions()
     r0 = env._reward(env.drones[0])
     r1 = env._reward(env.drones[1])
     assert 0 in env.global_targets_reached
@@ -170,7 +171,7 @@ def test_reward_global_first_touch_and_obstacles():
     # Put drone 2 inside obstacle radius
     env.drones[2].pos = np.array([5.0, 5.0])
     env._reward(env.drones[2])
-    assert env.obstacle_encounters == 1
+    assert env.near_obstacle_steps == 1
 
 
 def test_curriculum_default_and_evolution_optimizer_identity():

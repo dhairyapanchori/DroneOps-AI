@@ -131,7 +131,7 @@ def test_clear_path_and_sustained_contact_deduplication():
     # Near obstacle (inside OBSTACLE_RADIUS=2.0, outside OBSTACLE_BODY_RADIUS+DRONE_RADIUS=1.35)
     env.drones[0].pos = np.array([0.0, 5.0 - 1.6])
     env.step(np.zeros((cfg.NUM_DRONES, cfg.ACTION_DIM), dtype=np.float32))
-    assert env.obstacle_encounters >= 1
+    assert env.near_obstacle_steps >= 1
     assert env.obstacle_collisions == 0  # near obstacle != physical collision
 
     # Sustained contact across 2 steps should count as 1 collision event, not 2

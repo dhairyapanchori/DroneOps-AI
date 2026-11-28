@@ -67,7 +67,15 @@ COLLISION_SAFETY_MARGIN = 0.01
 COLLISION_RESTITUTION   = 0.5
 COLLISION_PENALTY       = 1.5    # discrete penalty per new drone-obstacle contact
 DRONE_COLLISION_PENALTY = 1.0    # discrete penalty per new drone-drone contact
-PHYSICS_VERSION         = "collision_v1"
+PHYSICS_SUBSTEPS        = 14     # max rel disp/substep ~0.606 < 2*DRONE_RADIUS (0.70)
+HOME_RADIUS             = 2.0    # return-to-base arrival radius around (0, 0)
+PHYSICS_VERSION         = "collision_v2_substeps"
+
+# ── Checkpointing, Validation & Evolution Seeds ───────────────────────
+SAVE_EVERY = 25
+EVAL_EVERY = 25
+VAL_SEEDS  = [500, 501, 502, 503, 504]
+EVO_SEEDS  = [900, 901, 902]
 
 # ── Demo & Testing ────────────────────────────────────────────────────
 # If True, accelerates curriculum progression for fast interview demonstrations

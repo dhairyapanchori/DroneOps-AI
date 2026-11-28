@@ -63,8 +63,8 @@ flowchart TD
 - **Arena & Boundary Collisions**: $[-12, 12]^2$ 2D square world (`WORLD_BOUND = 12.0`). Each drone has physical radius `DRONE_RADIUS = 0.35`, so drone centres are clamped to `±(WORLD_BOUND - DRONE_RADIUS)` with damped velocity reflection (`COLLISION_RESTITUTION = 0.5`), including corner collisions.
 - **Kinematics & Energy**: Each drone is a 2D circular rigid-kinematics body (`core/drone.py`). Acceleration `action[:2]` is scaled by `0.2`, added to velocity, and clipped to `[-3.0, 3.0]` per axis. Each step drains `||action||_2 * 0.001` from initial energy `1.0`; reaching `0.0` permanently disables the drone (`alive = False`).
 - **Obstacle Proximity vs. Physical Collisions**:
-  - **Near-obstacle proximity zone** (`OBSTACLE_RADIUS = 2.0`): entering `< 2.0` triggers a linear soft proximity penalty (`OBSTACLE_PENALTY = 0.4`) and increments `obstacle_encounters`.
-  - **Solid physical obstacle core** (`OBSTACLE_BODY_RADIUS = 1.0`): geometric contact (`dist < DRONE_RADIUS + OBSTACLE_BODY_RADIUS = 1.35`) resolves penetration outward (preserving tangential velocity and reflecting inward normal velocity), handles exact-centre overlaps without NaN, increments `obstacle_collisions` once per new contact, and applies `COLLISION_PENALTY = 1.5`.
+  - **Near-obstacle proximity steps** (`OBSTACLE_RADIUS = 2.0`): entering `< 2.0` triggers a linear soft proximity penalty (`OBSTACLE_PENALTY = 0.4`) and increments `near_obstacle_steps`.
+  - **Solid physical obstacle core** (`OBSTACLE_BODY_RADIUS = 1.0`): geometric contact (`dist < DRONE_RADIUS + OBSTACLE_BODY_RADIUS = 1.35`) is resolved across `PHYSICS_SUBSTEPS = 14` substeps per step (preventing high-speed tunnelling, since max relative substep displacement `~0.606 < 2 * DRONE_RADIUS = 0.70`), reflects inward normal velocity while preserving tangential motion, handles exact-centre overlaps without NaN, increments `obstacle_collisions` once per new contact, and applies `COLLISION_PENALTY = 1.5`.
 - **Drone-to-Drone Collisions**: Pairwise geometric overlap (`dist < 2 * DRONE_RADIUS = 0.70`) is resolved symmetrically across both drones over bounded iterative passes (`COLLISION_SAFETY_MARGIN = 0.01`) with deterministic fallback separation for exact overlaps, velocity impulse reflection, and `DRONE_COLLISION_PENALTY = 1.0` per new contact.
 - **Sustained Contact Deduplication**: Active obstacle and drone contacts are tracked across steps so resting contact does not repeatedly count new collision events or multiply-penalize every frame.
 - **Failures & Reproducibility**: Binomial pre-episode failure injection scaled by the curriculum phase, using an environment-owned `np.random.Generator` (`SwarmEnv(seed=...)`).
@@ -126,9 +126,9 @@ Per alive drone, per step (`env/swarm_env.py`), clipped to `[-3.0, 8.0]`:
 
 $$r_i = \text{clip}\!\left(\sum_{t \notin \mathcal{G}} \frac{1}{1 + d_{i,t}} + 2.0 \cdot \mathbb{I}[\text{first global hit}] + 0.15 \cdot \mathbb{I}[\text{closest alive to } t \notin \mathcal{G}] - \sum_{o:\,d_{i,o}<2} 0.4\!\left(1 - \frac{d_{i,o}}{2}\right) + 0.01 \cdot e_i,\; -3,\; 8\right)$$
 
-- **Global First-Touch Bonus**: `+2.0` is awarded **once per target globally** to the first drone reaching `TARGET_RADIUS = 1.5`, eliminating multi-drone target farming.
-- **Uncovered-Target Shaping & Coordination**: Proximity and closest-drone bonuses apply only to uncovered targets $\notin \mathcal{G}$, encouraging the swarm to split across targets.
-- **Tracked Episode Metrics** (`SwarmEnv.episode_metrics()` / `Metrics`): `unique_target_coverage`, `target_completion_rate`, `duplicate_visits`, `obstacle_encounters`, `obstacle_collisions`, `drone_collisions`, `total_collisions`, `collision_penalties`, `collision_affected_drones`, `collision_free`, `mean_energy`, `drones_failed`, `mission_success`, and `coordination`.
+- **Global First-Touch Bonus (Fair Attribution)**: `_process_target_completions()` evaluates all targets once per step and awards `+2.0` **only to the closest alive drone** (deterministic tie-break by `drone.id`), eliminating iteration-order bias and multi-drone target farming.
+- **Return-Home Shaping**: During `MissionPhase.RETURN`, alive drones receive `HOME_POS = [0, 0]` as their goal and earn `0.5 / (1 + dist_home)` plus a one-time `+1.0` arrival bonus within `HOME_RADIUS = 2.0`.
+- **Tracked Episode Metrics** (`SwarmEnv.episode_metrics()` / `Metrics`): `unique_target_coverage`, `all_objectives_completed`, `drones_returned`, `return_rate`, `mission_abort`, `duplicate_visits`, `near_obstacle_steps`, `obstacle_collisions`, `drone_collisions`, `total_collisions`, `collision_penalties`, `collision_affected_drones`, `collision_free`, `mean_energy`, `drones_failed`, `mission_success`, and `coordination`.
 
 ---
 
@@ -206,20 +206,20 @@ Outputs are saved to `reports/benchmarks/`:
 - `benchmark_report.md` (summary comparison table)
 - 6 comparison plots (`avg_reward_comparison.png`, `mission_success_rate_comparison.png`, `target_coverage_comparison.png`, `obstacle_collision_comparison.png`, `drone_collision_comparison.png`, `remaining_energy_comparison.png`)
 
-### Held-Out 30-Seed Benchmark Results (`seeds 1000..1029`, Phase 3, `collision_v1`)
+### Held-Out 30-Seed Benchmark & Ablation Results (`seeds 1000..1029`, Phase 3, `collision_v2_substeps`)
 
-| Policy | Success Rate (95% Wilson CI) | Target Coverage | Avg Reward | Obstacle Collisions | Drone Collisions | Collision-Free Ep | Remaining Energy |
+| Policy | Success Rate (95% Wilson CI) | Target Coverage | Avg Reward | Obstacle Collisions | Drone Collisions | Collision-Free Ep (95% Wilson CI) | Remaining Energy |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Random** | 80.0% ± 13.9% | 91.1% ± 7.0% | 16.33 ± 4.30 | 12.27 ± 1.54 | 3.90 ± 0.69 | 0.0% | 0.888 ± 0.002 |
-| **Heuristic (Goal-Conditioned)** | **100.0% ± 5.7%** | **100.0% ± 0.0%** | 6.03 ± 0.98 | **1.20 ± 0.39** | **0.07 ± 0.13** | **30.0%** | 0.989 ± 0.002 |
-| **SAC (10-ep controlled run, seed 42)** | 10.0% ± 11.1% | 45.6% ± 11.1% | 32.14 ± 4.13 | 5.10 ± 1.68 | 3.97 ± 1.33 | 0.0% | 0.997 ± 0.000 |
+| **Random** | 80.0% [62.7%, 90.5%] | 91.1% ± 7.0% | 19.69 ± 3.56 | 12.60 ± 1.15 | 4.70 ± 0.81 | 0.0% [0.0%, 11.3%] | 0.888 ± 0.002 |
+| **Heuristic (Goal-Conditioned)** | **93.3% [78.7%, 98.2%]** | **97.8% ± 3.0%** | 14.38 ± 1.33 | 10.40 ± 2.12 | 17.60 ± 3.32 | 0.0% [0.0%, 11.3%] | 0.887 ± 0.011 |
+| **SAC Model A (Direct 20-d MLP, 25 eps)** | 43.3% [27.4%, 60.8%] | 74.4% ± 10.2% | 26.03 ± 3.27 | 5.37 ± 1.65 | 1.93 ± 0.55 | 0.0% [0.0%, 11.3%] | 0.998 ± 0.000 |
+| **SAC Model B (Full Rep Stack, 25 eps)** | 40.0% [24.6%, 57.7%] | 66.7% ± 11.3% | **30.92 ± 4.40** | **3.67 ± 0.96** | **1.33 ± 0.42** | **6.7% [1.8%, 21.3%]** | 0.997 ± 0.000 |
 
-> **Honest Note on SAC:** The SAC row above reflects a **10-episode controlled smoke-training run** (`seed 42`, ~10s/ep on CPU after warmup) rather than a full 500-episode converged run. Notice also why reward alone is misleading: Random earns higher episode reward than Heuristic (`16.33` vs `6.03`) simply because it wanders for all 150 steps, whereas Heuristic completes all targets cleanly with near-zero drone collisions (`0.07`/ep). Run full multi-seed training with:
+> **Honest Note on Training Budget & Ablation:** Full 500-episode CPU training takes ~2 hours per seed (`~14s/ep` with `MissionTransformer`). Both `Model A` and `Model B` above were evaluated at the **25-episode checkpoint** (`seed 42`, still in Curriculum Phase 0). Even early in training, `Model B` (MetaAdapter + GNN + Transformer) achieves fewer obstacle/drone collisions (`3.67` / `1.33` vs `5.37` / `1.93`) and higher reward, while `Model A` trains ~2.2× faster. `checkpoints/seed42/latest` is resumable to 500 episodes via:
 > ```bash
-> python main.py --episodes 500 --seed 42 --no-dashboard --checkpoint-dir checkpoints/seed42
-> python main.py --episodes 500 --seed 43 --no-dashboard --checkpoint-dir checkpoints/seed43
-> python main.py --episodes 500 --seed 44 --no-dashboard --checkpoint-dir checkpoints/seed44
+> python main.py --resume checkpoints/seed42/latest --episodes 500 --seed 42 --no-dashboard --checkpoint-dir checkpoints/seed42
 > ```
+> See also [docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md) and [docs/PROJECT_SUMMARY.md](docs/PROJECT_SUMMARY.md).
 
 ---
 

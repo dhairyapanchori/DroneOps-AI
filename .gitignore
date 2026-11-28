@@ -29,7 +29,7 @@ Desktop.ini
 runs/
 logs/
 checkpoints/
-reports/benchmarks/
+reports/
 *.ckpt
 
 # ── Jupyter ───────────────────────────────────────────────────────────

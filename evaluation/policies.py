@@ -22,10 +22,14 @@ class ObsIdx:
     NEIGHBOR_DISTS    = slice(6, 11)
     NEAREST_N_DIR     = slice(11, 13)
     NEAREST_OBS_DIST  = 13
-    ASSIGNED_TGT_DIST = 14
-    ASSIGNED_TGT_DIR  = slice(15, 17)
+    GOAL_DISTANCE     = 14
+    GOAL_DIRECTION    = slice(15, 17)
     OBS_DIR           = slice(17, 19)
-    ASSIGNMENT_VALID  = 19
+    GOAL_VALID        = 19
+    # Backward-compatible aliases
+    ASSIGNED_TGT_DIST = GOAL_DISTANCE
+    ASSIGNED_TGT_DIR  = GOAL_DIRECTION
+    ASSIGNMENT_VALID  = GOAL_VALID
 
 
 @dataclass
@@ -122,10 +126,19 @@ class SACPolicy:
         checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
         allow_legacy_physics: bool = False,
     ):
-        self.actor = SACActorNet(FUSED_DIM, ACTION_DIM)
-        self.gnn   = SwarmGNN(STATE_DIM)
-        self.trans = MissionTransformer(STATE_DIM)
-        self.meta  = MetaAdapter(STATE_DIM)
+        import json, os
+        meta_path = os.path.join(checkpoint_dir, "metadata.json")
+        use_rep = True
+        if os.path.exists(meta_path):
+            with open(meta_path, "r", encoding="utf-8") as f:
+                use_rep = bool(json.load(f).get("use_representation", True))
+
+        self.use_representation = use_rep
+        in_dim = FUSED_DIM if use_rep else STATE_DIM
+        self.actor = SACActorNet(in_dim, ACTION_DIM)
+        self.gnn   = SwarmGNN(STATE_DIM) if use_rep else None
+        self.trans = MissionTransformer(STATE_DIM) if use_rep else None
+        self.meta  = MetaAdapter(STATE_DIM) if use_rep else None
 
         info = load_checkpoints(
             checkpoint_dir,
@@ -139,12 +152,15 @@ class SACPolicy:
         self.is_legacy_physics = info["is_legacy_physics"]
 
         for net in (self.actor, self.gnn, self.trans, self.meta):
-            net.eval()
+            if net is not None:
+                net.eval()
 
     def reset(self, seed: int | None = None):
         pass
 
     def _fuse(self, s_t: torch.Tensor) -> torch.Tensor:
+        if not self.use_representation:
+            return s_t
         mask = s_t[..., ObsIdx.ALIVE] > 0.5
         adapted = self.meta(s_t, mask=mask)
         gnn_ctx = self.gnn(adapted, mask=mask)

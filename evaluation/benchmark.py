@@ -17,13 +17,15 @@ METRIC_KEYS = [
     "mission_success",
     "unique_target_coverage",
     "targets_completed",
+    "return_rate",
+    "mission_abort",
     "duplicate_visits",
     "episode_reward",
     "obstacle_collisions",
     "drone_collisions",
     "total_collisions",
     "collision_free",
-    "near_obstacle_encounters",
+    "near_obstacle_steps",
     "drones_failed",
     "remaining_energy",
     "energy_consumed",
@@ -35,20 +37,49 @@ METRIC_KEYS = [
 def _stats(values: list[float], is_binary: bool = False) -> dict:
     arr = np.asarray(values, dtype=np.float64)
     n = len(arr)
-    mean = float(np.mean(arr)) if n > 0 else 0.0
-    median = float(np.median(arr)) if n > 0 else 0.0
+    if n == 0:
+        return {
+            "n": 0,
+            "mean": 0.0,
+            "median": 0.0,
+            "std": 0.0,
+            "ci95": 0.0,
+            "ci95_low": 0.0,
+            "ci95_high": 0.0,
+            "interval_type": "wilson_95" if is_binary else "normal_95",
+        }
+    mean = float(np.mean(arr))
+    median = float(np.median(arr))
     std = float(np.std(arr, ddof=1)) if n > 1 else 0.0
-    if is_binary and n > 0:
+    if is_binary:
         z = 1.96
-        denom = 1.0 + (z * z) / n
-        ci95 = float((z / denom) * math.sqrt((mean * (1.0 - mean)) / n + (z * z) / (4.0 * n * n)))
-    else:
-        ci95 = float(1.96 * std / math.sqrt(n)) if n > 1 else 0.0
+        z2 = z * z
+        denom = 1.0 + z2 / n
+        center = (mean + z2 / (2.0 * n)) / denom
+        half = (z / denom) * math.sqrt((mean * (1.0 - mean)) / n + z2 / (4.0 * n * n))
+        ci_low = max(0.0, center - half)
+        ci_high = min(1.0, center + half)
+        return {
+            "n": n,
+            "mean": round(mean, 4),
+            "median": round(median, 4),
+            "std": round(std, 4),
+            "ci95": round(half, 4),
+            "ci95_low": round(ci_low, 4),
+            "ci95_high": round(ci_high, 4),
+            "interval_type": "wilson_95",
+        }
+
+    ci95 = float(1.96 * std / math.sqrt(n)) if n > 1 else 0.0
     return {
+        "n": n,
         "mean": round(mean, 4),
         "median": round(median, 4),
         "std": round(std, 4),
         "ci95": round(ci95, 4),
+        "ci95_low": round(mean - ci95, 4),
+        "ci95_high": round(mean + ci95, 4),
+        "interval_type": "normal_95",
     }
 
 
@@ -81,13 +112,15 @@ def evaluate_policy(
             "mission_success": 1.0 if m["mission_success"] else 0.0,
             "unique_target_coverage": float(m["unique_target_coverage"]),
             "targets_completed": float(len(env.global_targets_reached)),
+            "return_rate": float(m["return_rate"]),
+            "mission_abort": 1.0 if m["mission_abort"] else 0.0,
             "duplicate_visits": float(m["duplicate_visits"]),
             "episode_reward": float(ep_reward),
             "obstacle_collisions": float(m["obstacle_collisions"]),
             "drone_collisions": float(m["drone_collisions"]),
             "total_collisions": float(m["total_collisions"]),
             "collision_free": 1.0 if m["collision_free"] else 0.0,
-            "near_obstacle_encounters": float(m["obstacle_encounters"]),
+            "near_obstacle_steps": float(m["near_obstacle_steps"]),
             "drones_failed": float(m["drones_failed"]),
             "remaining_energy": float(rem_energy),
             "energy_consumed": float(1.0 - rem_energy),
@@ -114,10 +147,18 @@ def _save_plots(summary: dict, output_dir: str) -> list[str]:
     saved_paths = []
     for key, title, ylabel, fname, scale in plot_specs:
         means = [summary[p][key]["mean"] * scale for p in policies]
-        errs  = [summary[p][key]["ci95"] * scale for p in policies]
+        low_errs = [max(0.0, (summary[p][key]["mean"] - summary[p][key]["ci95_low"]) * scale) for p in policies]
+        high_errs = [max(0.0, (summary[p][key]["ci95_high"] - summary[p][key]["mean"]) * scale) for p in policies]
 
         fig, ax = plt.subplots(figsize=(6.5, 4.0), dpi=130)
-        bars = ax.bar(policies, means, yerr=errs, capsize=5, color=colors, edgecolor="#1e293b")
+        bars = ax.bar(
+            policies,
+            means,
+            yerr=[low_errs, high_errs],
+            capsize=5,
+            color=colors,
+            edgecolor="#1e293b",
+        )
         ax.set_title(title, fontsize=11, fontweight="bold")
         ax.set_ylabel(ylabel)
         ax.grid(axis="y", alpha=0.3)
@@ -152,7 +193,7 @@ def run_benchmark(
 
     all_records = []
     summary = {}
-    BINARY_KEYS = {"mission_success", "collision_free"}
+    BINARY_KEYS = {"mission_success", "collision_free", "mission_abort"}
     for pol in policies:
         recs = evaluate_policy(pol, seeds, curriculum_ep=curriculum_ep)
         all_records.extend(recs)
@@ -202,14 +243,16 @@ def run_benchmark(
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for pname, s in summary.items():
+        ms = s["mission_success"]
+        cf = s["collision_free"]
         lines.append(
             f"| {pname} "
-            f"| {s['mission_success']['mean']*100:.1f}% ± {s['mission_success']['ci95']*100:.1f}% "
+            f"| {ms['mean']*100:.1f}% [{ms['ci95_low']*100:.1f}%, {ms['ci95_high']*100:.1f}%] "
             f"| {s['unique_target_coverage']['mean']*100:.1f}% ± {s['unique_target_coverage']['ci95']*100:.1f}% "
             f"| {s['episode_reward']['mean']:.2f} ± {s['episode_reward']['ci95']:.2f} "
             f"| {s['obstacle_collisions']['mean']:.2f} ± {s['obstacle_collisions']['ci95']:.2f} "
             f"| {s['drone_collisions']['mean']:.2f} ± {s['drone_collisions']['ci95']:.2f} "
-            f"| {s['collision_free']['mean']*100:.1f}% "
+            f"| {cf['mean']*100:.1f}% [{cf['ci95_low']*100:.1f}%, {cf['ci95_high']*100:.1f}%] "
             f"| {s['remaining_energy']['mean']:.3f} ± {s['remaining_energy']['ci95']:.3f} "
             f"| {s['surviving_drones']['mean']:.2f} |"
         )

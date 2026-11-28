@@ -60,28 +60,23 @@ class Drone:
                 if self.vel[axis] < 0:
                     self.vel[axis] = abs(self.vel[axis]) * COLLISION_RESTITUTION
 
-    def step(self, action):
-        """Apply one control step: accelerate, move, bounce off walls, drain energy.
-
-        Uses 2D acceleration control action[:2]; energy drain is proportional
-        to the actual 2D control norm. A drone whose energy reaches zero dies
-        permanently.
-        """
+    def step_substep(self, action, dt_frac: float = 1.0):
+        """Advance one physics substep of fraction `dt_frac` of a full step."""
         if not self.alive:
             return
 
         ctrl = np.asarray(action, dtype=np.float32)[:2]
-
-        # Update velocity and position
-        self.vel = np.clip(self.vel + ctrl * 0.2, -3.0, 3.0)
-        self.pos = self.pos + self.vel
-
-        # ── Hard boundary walls — radius-adjusted bounce and clamp ──
+        self.vel = np.clip(self.vel + ctrl * (0.2 * dt_frac), -3.0, 3.0)
+        self.pos = self.pos + self.vel * dt_frac
         self.clamp_to_bounds()
 
-        self.energy = max(0.0, self.energy - float(np.linalg.norm(ctrl)) * 0.001)
+        self.energy = max(0.0, self.energy - float(np.linalg.norm(ctrl)) * (0.001 * dt_frac))
         if self.energy <= 0.0:
             self.alive = False
+
+    def step(self, action):
+        """Apply one full control step (equivalent to step_substep with dt_frac=1.0)."""
+        self.step_substep(action, dt_frac=1.0)
 
     def state(self, neighbors, obstacles=None, targets=None, assigned_target=None):
         """Build the 20-dim normalised goal-conditioned observation vector.

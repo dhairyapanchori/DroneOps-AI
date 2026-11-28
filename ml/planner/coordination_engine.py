@@ -159,7 +159,7 @@ class TaskCoordinationEngine:
 
         self._refresh_drone_capacities(env)
         self._advance_task_lifecycles(env, phase, step)
-        self._run_allocation(step)
+        self._run_allocation(step, phase)
         self.coordination_state = self._build_coordination_state(env)
         return self.coordination_state
 
@@ -256,12 +256,13 @@ class TaskCoordinationEngine:
 
     # ── Internal: allocation ──────────────────────────────────────────────
 
-    def _run_allocation(self, step: int) -> None:
+    def _run_allocation(self, step: int, phase: MissionPhase = MissionPhase.SEARCH) -> None:
         """Assign PENDING tasks to available drones via the pluggable strategy.
 
-        Only runs when there are PENDING tasks and AVAILABLE/LOW_BATTERY drones.
-        Already-active tasks are not reallocated unless they were requeued.
+        Never allocates or reassigns tasks once the mission enters RETURN or IDLE.
         """
+        if phase in (MissionPhase.RETURN, MissionPhase.IDLE):
+            return
         pending_tasks = [t for t in self._tasks.values()
                          if t.status is TaskStatus.PENDING]
         if not pending_tasks:
