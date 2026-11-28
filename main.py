@@ -1,21 +1,39 @@
 """Training entry point — runs the full SAC + curriculum + evolution pipeline.
 
-Saves five checkpoints (actor / critic / gnn / trans / meta) to the project
-root on completion; visualise them with run_dashboard.py.
+Saves five checkpoints + metadata.json to `checkpoints/` (or `--checkpoint-dir`).
 """
 
+import argparse
 import threading
 from training.trainer import Trainer
+from utils.checkpoints import DEFAULT_CHECKPOINT_DIR
+from utils.config import MAX_EPISODES
 
-if __name__ == "__main__":
+
+def main():
+    parser = argparse.ArgumentParser(description="Train Goal-Conditioned SAC Drone Swarm.")
+    parser.add_argument("--episodes", type=int, default=MAX_EPISODES, help="Number of training episodes")
+    parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility")
+    parser.add_argument("--checkpoint-dir", type=str, default=DEFAULT_CHECKPOINT_DIR, help="Checkpoint output directory")
+    parser.add_argument("--no-dashboard", action="store_true", help="Run headless training without Qt dashboard")
+    args = parser.parse_args()
+
+    trainer = Trainer(
+        seed=args.seed,
+        max_episodes=args.episodes,
+        checkpoint_dir=args.checkpoint_dir,
+    )
+
+    if args.no_dashboard:
+        trainer.train()
+        return
+
     from visualization.training_dashboard import TrainingDashboard
-    
-    trainer = Trainer()
     dashboard = TrainingDashboard(trainer)
-    
-    # Run training in background thread so dashboard can run in main thread
     train_thread = threading.Thread(target=trainer.train, daemon=True)
     train_thread.start()
-    
-    # Run dashboard in main thread (blocking until window is closed or training ends)
     dashboard.run()
+
+
+if __name__ == "__main__":
+    main()

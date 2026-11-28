@@ -33,14 +33,14 @@ The project is built in pure Python / PyTorch / NumPy with real-time Qt/PyQtGrap
 
 ```mermaid
 flowchart TD
-    ENV["SwarmEnv (6 Drones, 2D Arena, Obstacles, Targets)"] -->|"(6, 19) obs + alive_mask"| META["MetaAdapter (FiLM, masked mean)"]
-    ENV -.->|"telemetry (advisory only)"| PLANNER["MissionPlanner & TaskCoordinationEngine"]
-    PLANNER -.->|"phases, tasks, directives"| DASH["Training Dashboard / Mission Control"]
+    ENV["SwarmEnv (6 Drones, Collision-Aware 2D Arena)"] -->|"updates objectives & tasks"| PLANNER["MissionPlanner & TaskCoordinationEngine"]
+    PLANNER -->|"assigned_target_id per drone"| OBS["Goal-Conditioned Local Obs (6 × 20) + alive_mask"]
+    OBS --> META["MetaAdapter (FiLM, masked mean)"]
 
-    META -->|"adapted (6, 19)"| GNN["SwarmGNN (masked mean-pool, 64-d)"]
-    META -->|"adapted (6, 19)"| TRANS["MissionTransformer (masked self-attn, 64-d)"]
+    META -->|"adapted (6, 20)"| GNN["SwarmGNN (masked mean-pool, 64-d)"]
+    META -->|"adapted (6, 20)"| TRANS["MissionTransformer (masked self-attn, 64-d)"]
 
-    META --> FUSE["Concatenate → Fused Embedding (6, 147)"]
+    META --> FUSE["Concatenate → Fused Embedding (6, 148)"]
     GNN --> FUSE
     TRANS --> FUSE
 
@@ -49,6 +49,12 @@ flowchart TD
     ACTOR -->|"actions (6, 2)"| ENV
     EVO["EvolutionEngine (1+8 ES, in-place weight copy)"] -->|"periodic elitist update"| ACTOR
 ```
+
+**Why this architecture?**
+- **Shared policy**: All 6 drones share one Actor and Twin Critic, giving 6× sample efficiency and permutation-symmetric coordination.
+- **Goal-conditioned observations**: `MissionPlanner` / `TaskCoordinationEngine` decides *which* target each drone owns, while the SAC Actor decides *how* to fly there safely.
+- **SAC**: Continuous entropy-regularised control with automatic $\alpha$ tuning handles smooth 2D acceleration without manual exploration noise schedules.
+- **MetaAdapter, GNN & Transformer**: Provide swarm-level context (masked FiLM normalization, mean-field social pooling, and content-based self-attention) that a single drone's local observation lacks.
 
 ---
 
@@ -73,7 +79,7 @@ flowchart TD
 - Continuous 2D acceleration control `(ax, ay) ∈ [-1, 1]^2`.
 - Energy consumption is proportional to the 2D control norm `||action||_2`.
 
-### Observation Space (`STATE_DIM = 19` per drone)
+### Observation Space (`STATE_DIM = 20` per drone)
 | Indices | Feature | Range / Notes |
 |---|---|---|
 | `0..1` | Normalized position `(x, y) / 12.0` | `[-1, 1]` |
@@ -83,11 +89,12 @@ flowchart TD
 | `6..10` | Sorted distances to up to 5 alive neighbours (`/ 24.0`), padded with `1.0` | `[0, 1]` |
 | `11..12` | Unit direction vector to nearest alive neighbour | `[-1, 1]` |
 | `13` | Normalized distance to nearest obstacle (`/ 24.0`, `1.0` if none) | `[0, 1]` |
-| `14` | Normalized distance to nearest target (`/ 24.0`, `1.0` if none) | `[0, 1]` |
-| `15..16` | Unit direction vector to nearest target | `[-1, 1]` |
+| `14` | Normalized distance to **assigned target** (`/ 24.0`, `1.0` if unassigned) | `[0, 1]` |
+| `15..16` | Unit direction vector to **assigned target** (`[0, 0]` if unassigned) | `[-1, 1]` |
 | `17..18` | Unit direction vector to nearest obstacle | `[-1, 1]` |
+| `19` | `assignment_valid` flag (`1.0` if assigned, `0.0` if unassigned/dead) | `{0, 1}` |
 
-Dead drones return all zeros (`alive = 0.0`), making dead status unambiguously distinguishable from missing-neighbour padding (`1.0`).
+Dead drones return all zeros (`alive = 0.0, assignment_valid = 0.0`), making dead status unambiguously distinguishable from missing-neighbour padding (`1.0`).
 
 ---
 
@@ -146,11 +153,11 @@ Every `EVOLVE_EVERY = 50` episodes, `EvolutionEngine` (`ml/evolution/evolution_e
 
 ---
 
-## 11. Mission Planner & Task Allocation
+## 11. Mission Planner & Goal-Conditioned Task Allocation
 
-`MissionPlanner` (`ml/planner/mission_planner.py`) and `TaskCoordinationEngine` (`ml/planner/coordination_engine.py`) manage mission phases (`IDLE`, `SEARCH`, `RESCUE`, `RETURN`), task lifecycles (`PENDING → ASSIGNED → IN_PROGRESS → COMPLETED | FAILED`), and `MultiCriteriaAllocator` (distance, battery, workload) with automatic task requeuing when an assigned drone goes offline.
+`MissionPlanner` (`ml/planner/mission_planner.py`) and `TaskCoordinationEngine` (`ml/planner/coordination_engine.py`) manage mission phases (`IDLE`, `SEARCH`, `RESCUE`, `RETURN`), task lifecycles (`PENDING → ASSIGNED → IN_PROGRESS → COMPLETED | FAILED`), and `MultiCriteriaAllocator` (distance, battery, workload) with automatic task reassignment when an assigned drone goes offline.
 
-> **Important Design Note:** Mission Planner directives and task assignments are **advisory only** in this release. They drive mission telemetry, logging, task-reassignment tracking, and dashboard visualization, and are **not** fed into the SAC Actor's observation vector.
+`SwarmEnv` owns the planner and injects each drone's assigned target (`assigned_target_dist`, `assigned_target_dir`, `assignment_valid`) directly into its 20-dim observation during both `Trainer` rollouts and `evaluate.py` benchmarks. Unassigned drones receive `assignment_valid = 0.0` so they avoid crowding already-assigned targets.
 
 ---
 
@@ -199,6 +206,21 @@ Outputs are saved to `reports/benchmarks/`:
 - `benchmark_report.md` (summary comparison table)
 - 6 comparison plots (`avg_reward_comparison.png`, `mission_success_rate_comparison.png`, `target_coverage_comparison.png`, `obstacle_collision_comparison.png`, `drone_collision_comparison.png`, `remaining_energy_comparison.png`)
 
+### Held-Out 30-Seed Benchmark Results (`seeds 1000..1029`, Phase 3, `collision_v1`)
+
+| Policy | Success Rate (95% Wilson CI) | Target Coverage | Avg Reward | Obstacle Collisions | Drone Collisions | Collision-Free Ep | Remaining Energy |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Random** | 80.0% ± 13.9% | 91.1% ± 7.0% | 16.33 ± 4.30 | 12.27 ± 1.54 | 3.90 ± 0.69 | 0.0% | 0.888 ± 0.002 |
+| **Heuristic (Goal-Conditioned)** | **100.0% ± 5.7%** | **100.0% ± 0.0%** | 6.03 ± 0.98 | **1.20 ± 0.39** | **0.07 ± 0.13** | **30.0%** | 0.989 ± 0.002 |
+| **SAC (10-ep controlled run, seed 42)** | 10.0% ± 11.1% | 45.6% ± 11.1% | 32.14 ± 4.13 | 5.10 ± 1.68 | 3.97 ± 1.33 | 0.0% | 0.997 ± 0.000 |
+
+> **Honest Note on SAC:** The SAC row above reflects a **10-episode controlled smoke-training run** (`seed 42`, ~10s/ep on CPU after warmup) rather than a full 500-episode converged run. Notice also why reward alone is misleading: Random earns higher episode reward than Heuristic (`16.33` vs `6.03`) simply because it wanders for all 150 steps, whereas Heuristic completes all targets cleanly with near-zero drone collisions (`0.07`/ep). Run full multi-seed training with:
+> ```bash
+> python main.py --episodes 500 --seed 42 --no-dashboard --checkpoint-dir checkpoints/seed42
+> python main.py --episodes 500 --seed 43 --no-dashboard --checkpoint-dir checkpoints/seed43
+> python main.py --episodes 500 --seed 44 --no-dashboard --checkpoint-dir checkpoints/seed44
+> ```
+
 ---
 
 ## 15. Installation
@@ -243,11 +265,13 @@ Trains for `MAX_EPISODES = 500` episodes under `collision_v1` physics, opens the
 
 ---
 
-## 18. How to Run Tests
+## 18. How to Run Tests & CI
 
 ```bash
 python -m pytest -v
 ```
+
+GitHub Actions CI (`.github/workflows/ci.yml`) automatically runs bytecode compilation, Ruff linting, and the full `pytest` suite on every push and pull request to `main`.
 
 ---
 

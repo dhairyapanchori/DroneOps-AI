@@ -32,6 +32,7 @@ basic navigation before coordination and robustness pressures are added.
 import math
 import numpy as np
 from core.drone import Drone, _unit_vec
+from ml.planner.mission_planner import MissionPlanner
 from utils.config import *
 
 TARGET_RADIUS = 1.5
@@ -71,6 +72,7 @@ class SwarmEnv:
         self.failed_ids             = set()
         self.terminated             = np.zeros(NUM_DRONES, dtype=bool)
         self.truncated              = False
+        self.planner                = MissionPlanner()
 
     # ── Curriculum helpers ────────────────────────────────────────────
 
@@ -163,6 +165,7 @@ class SwarmEnv:
                     self.failed_ids.add(int(fid))
                     self.terminated[int(fid)] = True
 
+        self.planner.begin_mission(self)
         return self.states()
 
     def alive_mask(self):
@@ -177,10 +180,28 @@ class SwarmEnv:
         """All other drones (alive or not) from drone `d`'s perspective."""
         return [x for x in self.drones if x.id != d.id]
 
+    def assigned_target_id(self, drone_id: int):
+        """Return the active objective/target id assigned to `drone_id`, or None."""
+        cs = self.planner.state.coordination
+        if cs is None:
+            return None
+        return cs.drone_assignments.get(drone_id)
+
+    def _assigned_target_pos(self, drone_id: int):
+        tid = self.assigned_target_id(drone_id)
+        if tid is None or tid < 0 or tid >= len(self.targets):
+            return None
+        return self.targets[tid]
+
     def states(self):
-        """Stacked per-drone observations, shape (NUM_DRONES, STATE_DIM)."""
+        """Stacked per-drone goal-conditioned observations, shape (NUM_DRONES, STATE_DIM)."""
         return np.array([
-            d.state(self.neighbors(d), self.obstacles, self.targets)
+            d.state(
+                self.neighbors(d),
+                self.obstacles,
+                self.targets,
+                assigned_target=self._assigned_target_pos(d.id),
+            )
             for d in self.drones
         ])
 
@@ -340,6 +361,7 @@ class SwarmEnv:
         self.truncated  = self.t >= MAX_STEPS
         all_dead        = bool(np.all(self.terminated))
         done            = bool(all_dead or self.truncated)
+        self.planner.update(self)
         return self.states(), rewards, done
 
     def episode_metrics(self):

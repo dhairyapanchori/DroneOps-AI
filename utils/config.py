@@ -8,9 +8,11 @@ STATE_DIM (MetaAdapter, passthrough shape) + 64 (GNN) + 64 (Transformer).
 
 # ── Core dimensions ───────────────────────────────────────────────────
 NUM_DRONES = 6
-STATE_DIM  = 19
+STATE_DIM  = 20
 ACTION_DIM = 2
-FUSED_DIM  = 147   # 19 + 64 + 64
+FUSED_DIM  = 148   # 20 + 64 + 64
+OBS_SCHEMA_VERSION    = "goal_conditioned_v1"
+MISSION_PLANNING_MODE = "goal_conditioned_task_engine"
 
 # ── SAC hyperparameters ───────────────────────────────────────────────
 LR_ACTOR  = 3e-4

@@ -17,7 +17,7 @@ class MissionTransformer(nn.Module):
     loss (see training/trainer.py).
     """
 
-    def __init__(self, state_dim=19, d_model=64):
+    def __init__(self, state_dim=20, d_model=64):
         super().__init__()
         self.proj = nn.Linear(state_dim, d_model)
         enc_layer = nn.TransformerEncoderLayer(

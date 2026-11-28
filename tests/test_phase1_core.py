@@ -52,8 +52,8 @@ def test_observation_shape_normalization_and_masks():
     env.curriculum_ep = 0
     s = env.reset()
     assert s.shape == (cfg.NUM_DRONES, cfg.STATE_DIM)
-    assert cfg.STATE_DIM == 19
-    assert cfg.FUSED_DIM == 147
+    assert cfg.STATE_DIM == 20
+    assert cfg.FUSED_DIM == 148
     assert np.all(np.isfinite(s))
     assert np.all(s >= -1.0001) and np.all(s <= 1.0001)
 

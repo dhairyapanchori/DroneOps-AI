@@ -109,7 +109,7 @@ class SwarmDashboard:
     ):
         # 1. Models & Env
         self.env     = SwarmEnv()
-        self.planner = MissionPlanner()
+        self.planner = self.env.planner
 
         self.actor = Actor(FUSED_DIM, ACTION_DIM)
         self.gnn   = SwarmGNN(STATE_DIM)
@@ -783,7 +783,6 @@ class SwarmDashboard:
             self._prev_completed   = set()
 
             s    = self.env.reset()
-            self.planner.begin_mission(self.env)
             self._append_log(f"00:00 Mission {ep + 1} started")
             ep_r = 0.0
             done = False
@@ -794,7 +793,6 @@ class SwarmDashboard:
             while not done:
                 actions          = self._get_actions(s)
                 s, rewards, done = self.env.step(actions)
-                self.planner.update(self.env)
                 step_reward = rewards.mean()
                 ep_r       += step_reward
                 step       += 1

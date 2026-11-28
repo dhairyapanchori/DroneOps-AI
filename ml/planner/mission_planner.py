@@ -91,6 +91,7 @@ class MissionPlanner:
         self._phase_steps = {p: 0 for p in MissionPhase}
         # Register tasks with the coordination engine (resets engine state too)
         self._engine.register_tasks(objectives, start_step=0)
+        self.state.coordination = self._engine.update(env, self.state.phase)
         self._issue_directives(env)
         return self.state
 
@@ -100,10 +101,10 @@ class MissionPlanner:
         self._refresh_objectives(env)
         self.state.phase = self._derive_phase(env)
         self._phase_steps[self.state.phase] += 1
-        self._issue_directives(env)
-        # Update the coordination engine and store its snapshot in MissionState
+        # Update the coordination engine first so directives reflect live tasking
         coord = self._engine.update(env, self.state.phase)
         self.state.coordination = coord
+        self._issue_directives(env)
         return self.state
 
     def mission_summary(self):
@@ -159,28 +160,20 @@ class MissionPlanner:
     # ── Internal: directive issue ─────────────────────────────────────
 
     def _issue_directives(self, env):
-        phase     = self.state.phase
-        alive_ids = [d.id for d in env.drones if d.alive]
-        positions = {d.id: d.pos for d in env.drones}
+        phase = self.state.phase
+        coord = self.state.coordination
+        tasking = coord.drone_assignments if coord is not None else {}
         directives = {}
-
-        if phase is MissionPhase.RESCUE:
-            tasking = self.allocator.assign(self.state.unfinished_objectives(),
-                                            positions, alive_ids)
-        else:
-            tasking = {}
 
         for rank, d in enumerate(env.drones):
             if not d.alive:
                 directives[d.id] = DroneDirective(d.id, MissionPhase.IDLE)
-            elif phase is MissionPhase.SEARCH:
-                # Round-robin zone coverage — spreads the swarm before
-                # any objective has been located.
-                zone = rank % self.zones.n_zones
-                directives[d.id] = DroneDirective(d.id, phase, zone_id=zone)
-            elif phase is MissionPhase.RESCUE:
-                directives[d.id] = DroneDirective(d.id, phase,
-                                                  objective_id=tasking.get(d.id))
+            elif phase in (MissionPhase.SEARCH, MissionPhase.RESCUE):
+                obj_id = tasking.get(d.id)
+                zone = (rank % self.zones.n_zones) if obj_id is None else None
+                directives[d.id] = DroneDirective(
+                    d.id, phase, zone_id=zone, objective_id=obj_id
+                )
             else:   # RETURN / IDLE — regroup toward the central zone
                 home = self.zones.zone_of(np.zeros(2))
                 directives[d.id] = DroneDirective(d.id, phase, zone_id=home)

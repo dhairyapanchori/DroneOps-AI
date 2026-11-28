@@ -15,7 +15,11 @@ from utils.config import (
     ACTION_DIM,
     DRONE_RADIUS,
     FUSED_DIM,
+    MAX_EPISODES,
+    MAX_STEPS,
+    MISSION_PLANNING_MODE,
     NUM_DRONES,
+    OBS_SCHEMA_VERSION,
     OBSTACLE_BODY_RADIUS,
     OBSTACLE_RADIUS,
     PHYSICS_VERSION,
@@ -34,18 +38,28 @@ CHECKPOINT_FILES = {
 }
 
 
-def current_metadata() -> dict:
-    """Return architecture and physics metadata for the current configuration."""
+def current_metadata(
+    training_seed: int | None = None,
+    training_episodes: int | None = None,
+) -> dict:
+    """Return architecture, physics, and provenance metadata for the current configuration."""
     return {
-        "version": 2,
+        "version": 3,
+        "obs_schema_version": OBS_SCHEMA_VERSION,
+        "mission_planning_mode": MISSION_PLANNING_MODE,
         "physics_version": PHYSICS_VERSION,
         "num_drones": NUM_DRONES,
         "state_dim": STATE_DIM,
         "action_dim": ACTION_DIM,
         "fused_dim": FUSED_DIM,
-        "drone_radius": DRONE_RADIUS,
-        "obstacle_radius": OBSTACLE_RADIUS,
-        "obstacle_body_radius": OBSTACLE_BODY_RADIUS,
+        "training_seed": training_seed,
+        "training_episodes": training_episodes if training_episodes is not None else MAX_EPISODES,
+        "env_config": {
+            "max_steps": MAX_STEPS,
+            "drone_radius": DRONE_RADIUS,
+            "obstacle_radius": OBSTACLE_RADIUS,
+            "obstacle_body_radius": OBSTACLE_BODY_RADIUS,
+        },
     }
 
 
@@ -56,8 +70,10 @@ def save_checkpoints(
     gnn,
     trans,
     meta,
+    training_seed: int | None = None,
+    training_episodes: int | None = None,
 ) -> str:
-    """Save all five model state dicts and architecture metadata."""
+    """Save all five model state dicts and architecture/provenance metadata."""
     os.makedirs(checkpoint_dir, exist_ok=True)
     nets = {
         "actor": actor,
@@ -72,7 +88,11 @@ def save_checkpoints(
 
     meta_path = os.path.join(checkpoint_dir, METADATA_FILENAME)
     with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(current_metadata(), f, indent=2)
+        json.dump(
+            current_metadata(training_seed=training_seed, training_episodes=training_episodes),
+            f,
+            indent=2,
+        )
     return checkpoint_dir
 
 
@@ -90,7 +110,14 @@ def _validate_metadata(checkpoint_dir: str, allow_legacy_physics: bool = False) 
     expected = current_metadata()
     mismatches = [
         f"{k}: saved={saved.get(k)} vs expected={expected[k]}"
-        for k in ("num_drones", "state_dim", "action_dim", "fused_dim")
+        for k in (
+            "num_drones",
+            "state_dim",
+            "action_dim",
+            "fused_dim",
+            "obs_schema_version",
+            "mission_planning_mode",
+        )
         if saved.get(k) != expected[k]
     ]
     if mismatches:

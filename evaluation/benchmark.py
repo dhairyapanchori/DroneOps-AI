@@ -32,13 +32,18 @@ METRIC_KEYS = [
 ]
 
 
-def _stats(values: list[float]) -> dict:
+def _stats(values: list[float], is_binary: bool = False) -> dict:
     arr = np.asarray(values, dtype=np.float64)
     n = len(arr)
     mean = float(np.mean(arr)) if n > 0 else 0.0
     median = float(np.median(arr)) if n > 0 else 0.0
     std = float(np.std(arr, ddof=1)) if n > 1 else 0.0
-    ci95 = float(1.96 * std / math.sqrt(n)) if n > 1 else 0.0
+    if is_binary and n > 0:
+        z = 1.96
+        denom = 1.0 + (z * z) / n
+        ci95 = float((z / denom) * math.sqrt((mean * (1.0 - mean)) / n + (z * z) / (4.0 * n * n)))
+    else:
+        ci95 = float(1.96 * std / math.sqrt(n)) if n > 1 else 0.0
     return {
         "mean": round(mean, 4),
         "median": round(median, 4),
@@ -147,10 +152,14 @@ def run_benchmark(
 
     all_records = []
     summary = {}
+    BINARY_KEYS = {"mission_success", "collision_free"}
     for pol in policies:
         recs = evaluate_policy(pol, seeds, curriculum_ep=curriculum_ep)
         all_records.extend(recs)
-        summary[pol.name] = {k: _stats([r[k] for r in recs]) for k in METRIC_KEYS}
+        summary[pol.name] = {
+            k: _stats([r[k] for r in recs], is_binary=(k in BINARY_KEYS))
+            for k in METRIC_KEYS
+        }
 
     # 1. Per-episode CSV
     csv_path = os.path.join(output_dir, "per_episode_results.csv")

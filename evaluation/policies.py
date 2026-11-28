@@ -14,28 +14,29 @@ from utils.config import ACTION_DIM, FUSED_DIM, NUM_DRONES, STATE_DIM
 
 
 class ObsIdx:
-    """Named slices/indices matching Drone.state() 19-dim observation layout."""
-    POS              = slice(0, 2)
-    VEL              = slice(2, 4)
-    ENERGY           = 4
-    ALIVE            = 5
-    NEIGHBOR_DISTS   = slice(6, 11)
-    NEAREST_N_DIR    = slice(11, 13)
-    NEAREST_OBS_DIST = 13
-    NEAREST_TGT_DIST = 14
-    TGT_DIR          = slice(15, 17)
-    OBS_DIR          = slice(17, 19)
+    """Named slices/indices matching Drone.state() 20-dim goal-conditioned layout."""
+    POS               = slice(0, 2)
+    VEL               = slice(2, 4)
+    ENERGY            = 4
+    ALIVE             = 5
+    NEIGHBOR_DISTS    = slice(6, 11)
+    NEAREST_N_DIR     = slice(11, 13)
+    NEAREST_OBS_DIST  = 13
+    ASSIGNED_TGT_DIST = 14
+    ASSIGNED_TGT_DIR  = slice(15, 17)
+    OBS_DIR           = slice(17, 19)
+    ASSIGNMENT_VALID  = 19
 
 
 @dataclass
 class HeuristicConfig:
-    """Tunable gains for the rule-based HeuristicPolicy."""
-    w_target: float = 1.4
-    w_obstacle: float = 1.8
-    w_neighbor: float = 1.0
-    w_damping: float = 0.45
-    obstacle_trigger_dist: float = 4.0
-    neighbor_trigger_dist: float = 2.5
+    """Tunable gains for the goal-conditioned rule-based HeuristicPolicy."""
+    w_target: float = 1.1
+    w_obstacle: float = 2.0
+    w_neighbor: float = 1.8
+    w_damping: float = 0.60
+    obstacle_trigger_dist: float = 4.2
+    neighbor_trigger_dist: float = 3.0
 
 
 class RandomPolicy:
@@ -82,10 +83,11 @@ class HeuristicPolicy:
             if obs[ObsIdx.ALIVE] < 0.5:
                 continue
 
-            tgt_dir = obs[ObsIdx.TGT_DIR]
-            obs_dir = obs[ObsIdx.OBS_DIR]
-            nbr_dir = obs[ObsIdx.NEAREST_N_DIR]
-            vel     = obs[ObsIdx.VEL]
+            tgt_dir      = obs[ObsIdx.ASSIGNED_TGT_DIR]
+            assign_valid = obs[ObsIdx.ASSIGNMENT_VALID] > 0.5
+            obs_dir      = obs[ObsIdx.OBS_DIR]
+            nbr_dir      = obs[ObsIdx.NEAREST_N_DIR]
+            vel          = obs[ObsIdx.VEL]
 
             obs_dist_world = float(obs[ObsIdx.NEAREST_OBS_DIST]) * DIST_SCALE
             nbr_dist_world = float(obs[ObsIdx.NEIGHBOR_DISTS][0]) * DIST_SCALE
@@ -93,8 +95,10 @@ class HeuristicPolicy:
             obs_w = max(0.0, 1.0 - obs_dist_world / self.cfg.obstacle_trigger_dist)
             nbr_w = max(0.0, 1.0 - nbr_dist_world / self.cfg.neighbor_trigger_dist)
 
+            tgt_term = (self.cfg.w_target * tgt_dir) if assign_valid else np.zeros(2, dtype=np.float32)
+
             desired = (
-                self.cfg.w_target * tgt_dir
+                tgt_term
                 - self.cfg.w_obstacle * obs_w * obs_dir
                 - self.cfg.w_neighbor * nbr_w * nbr_dir
                 - self.cfg.w_damping * vel

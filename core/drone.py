@@ -83,17 +83,20 @@ class Drone:
         if self.energy <= 0.0:
             self.alive = False
 
-    def state(self, neighbors, obstacles=None, targets=None):
-        """Build the 19-dim normalised observation vector.
+    def state(self, neighbors, obstacles=None, targets=None, assigned_target=None):
+        """Build the 20-dim normalised goal-conditioned observation vector.
 
         Layout: [pos(2), vel(2), energy(1), alive(1), neighbor dists(5),
                  nearest neighbor dir(2), nearest obstacle dist(1),
-                 nearest target dist(1), target dir(2), obstacle dir(2)].
-        Dead drones observe all zeros (with alive=0.0).
+                 assigned target dist(1), assigned target dir(2),
+                 obstacle dir(2), assignment_valid(1)].
+        Dead drones observe all zeros (alive=0.0, assignment_valid=0.0).
         Missing/dead neighbour distances are padded with 1.0 (max range).
+        Unassigned alive drones observe assigned_target_dist=1.0,
+        assigned_target_dir=[0, 0], assignment_valid=0.0.
         """
         if not self.alive:
-            return np.zeros(19, dtype=np.float32)
+            return np.zeros(20, dtype=np.float32)
 
         alive_neighbors = [n for n in neighbors if n.alive]
         if alive_neighbors:
@@ -119,14 +122,14 @@ class Drone:
             nearest_obs = 1.0
             obs_dir     = np.zeros(2, dtype=np.float32)
 
-        if targets is not None and len(targets) > 0:
-            tgt_dists       = [float(np.linalg.norm(self.pos - t)) for t in targets]
-            nearest_tgt_idx = int(np.argmin(tgt_dists))
-            nearest_tgt     = min(tgt_dists[nearest_tgt_idx] / DIST_SCALE, 1.0)
-            tgt_dir         = _unit_vec(targets[nearest_tgt_idx] - self.pos)
+        if assigned_target is not None:
+            tgt_dist = min(float(np.linalg.norm(assigned_target - self.pos)) / DIST_SCALE, 1.0)
+            tgt_dir  = _unit_vec(assigned_target - self.pos)
+            assign_valid = 1.0
         else:
-            nearest_tgt = 1.0
-            tgt_dir     = np.zeros(2, dtype=np.float32)
+            tgt_dist = 1.0
+            tgt_dir  = np.zeros(2, dtype=np.float32)
+            assign_valid = 0.0
 
         return np.array([
             self.pos[0] / POS_SCALE,
@@ -138,7 +141,8 @@ class Drone:
             *n_dist[:5],
             *nearest_n_dir,
             nearest_obs,
-            nearest_tgt,
+            tgt_dist,
             *tgt_dir,
             *obs_dir,
+            assign_valid,
         ], dtype=np.float32)

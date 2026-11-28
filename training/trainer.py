@@ -40,6 +40,7 @@ Curriculum:
 """
 
 import copy
+import random
 import torch
 import torch.nn.functional as F
 import numpy as np
@@ -64,11 +65,24 @@ UPDATES_PER_STEP = 2   # gradient steps per update round
 
 class Trainer:
 
-    def __init__(self):
-        self.env = SwarmEnv()
+    def __init__(
+        self,
+        seed: int | None = None,
+        max_episodes: int | None = None,
+        checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
+    ):
+        self.seed = seed
+        self.max_episodes = max_episodes if max_episodes is not None else MAX_EPISODES
+        self.checkpoint_dir = checkpoint_dir
+        if seed is not None:
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
 
-        # Mission-command layer — advisory, sits above the control stack
-        self.planner = MissionPlanner()
+        self.env = SwarmEnv(seed=seed)
+
+        # Single source of truth: MissionPlanner owned by SwarmEnv
+        self.planner = self.env.planner
 
         # Actor — stochastic Gaussian policy
         self.actor  = SACActorNet(FUSED_DIM, ACTION_DIM)
@@ -258,12 +272,11 @@ class Trainer:
         """Full training run: curriculum episodes → SAC updates → evolution → save."""
         self.is_training = True
 
-        for ep in tqdm(range(MAX_EPISODES)):
+        for ep in tqdm(range(self.max_episodes)):
             self.current_ep = ep + 1
             # Tell environment which episode we're on (for curriculum)
             self.env.curriculum_ep = ep
             s    = self.env.reset()
-            self.planner.begin_mission(self.env)
             ep_r = 0.0
             done = False
 
@@ -278,7 +291,6 @@ class Trainer:
                         a = self.actor.sample(fused)[0].numpy()
 
                 ns, r, done = self.env.step(a)
-                self.planner.update(self.env)
                 # Use per-drone genuine termination (dead drones), NOT time-limit truncation
                 term_arr    = self.env.terminated.astype(np.float32)
                 self.buf.add(s, a, r / REWARD_SCALE, ns, term_arr)  # scale rewards
@@ -367,8 +379,10 @@ class Trainer:
         print(self.metrics.summary())
 
         ckpt_dir = save_checkpoints(
-            DEFAULT_CHECKPOINT_DIR,
+            self.checkpoint_dir,
             self.actor, self.critic, self.gnn, self.trans, self.meta,
+            training_seed=self.seed,
+            training_episodes=self.max_episodes,
         )
         print(f"Saved checkpoints + metadata to '{ckpt_dir}/'")
         self.log_events.append(f"Checkpoints Saved ({ckpt_dir}/)")

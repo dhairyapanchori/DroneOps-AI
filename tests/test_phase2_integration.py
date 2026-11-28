@@ -147,15 +147,13 @@ def test_training_dashboard_telemetry_and_metric_sync():
 
 def test_controlled_smoke_training_run(tmp_path, monkeypatch):
     """Run a tiny 3-episode smoke training loop and verify finite metrics + checkpoints."""
-    monkeypatch.setattr("training.trainer.MAX_EPISODES", 3)
-    monkeypatch.setattr("utils.config.MAX_EPISODES", 3)
     monkeypatch.setattr("training.trainer.WARMUP_STEPS", 50)
     monkeypatch.setattr("training.trainer.BATCH", 16)
-    monkeypatch.setattr("training.trainer.DEFAULT_CHECKPOINT_DIR", str(tmp_path / "smoke_ckpts"))
 
-    trainer = Trainer()
+    ckpt_dir = str(tmp_path / "smoke_ckpts")
+    trainer = Trainer(seed=42, max_episodes=3, checkpoint_dir=ckpt_dir)
     trainer.train()
 
     assert len(trainer.metrics.rewards) == 3
-    assert os.path.exists(os.path.join(str(tmp_path / "smoke_ckpts"), "actor_trained.pth"))
-    assert os.path.exists(os.path.join(str(tmp_path / "smoke_ckpts"), "metadata.json"))
+    assert os.path.exists(os.path.join(ckpt_dir, "actor_trained.pth"))
+    assert os.path.exists(os.path.join(ckpt_dir, "metadata.json"))

@@ -37,12 +37,13 @@ def test_heuristic_policy_directions_and_dead_mask():
     base[:, ObsIdx.ALIVE] = 1.0
     base[:, ObsIdx.NEIGHBOR_DISTS] = 1.0
     base[:, ObsIdx.NEAREST_OBS_DIST] = 1.0
-    base[:, ObsIdx.NEAREST_TGT_DIST] = 0.5
+    base[:, ObsIdx.ASSIGNED_TGT_DIST] = 0.5
     base[5, ObsIdx.ALIVE] = 0.0
 
-    # 1. Target attraction: target at +X -> action X > 0
+    # 1. Target attraction: assigned target at +X -> action X > 0
     s_tgt = base.copy()
-    s_tgt[0, ObsIdx.TGT_DIR] = [1.0, 0.0]
+    s_tgt[0, ObsIdx.ASSIGNED_TGT_DIR] = [1.0, 0.0]
+    s_tgt[0, ObsIdx.ASSIGNMENT_VALID] = 1.0
     a_tgt = pol.act(s_tgt)
     assert a_tgt.shape == (cfg.NUM_DRONES, cfg.ACTION_DIM)
     assert np.all(a_tgt >= -1.0) and np.all(a_tgt <= 1.0)
