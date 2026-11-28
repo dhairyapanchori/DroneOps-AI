@@ -2,7 +2,6 @@
 
 import os
 import numpy as np
-import torch
 
 import utils.config as cfg
 from env.swarm_env import SwarmEnv, TARGET_REWARD

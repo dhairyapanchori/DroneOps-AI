@@ -5,8 +5,8 @@ import numpy as np
 import torch
 
 import utils.config as cfg
-from core.drone import Drone, VEL_SCALE, WORLD_BOUND
-from env.swarm_env import SwarmEnv, OBSTACLE_RADIUS, TARGET_RADIUS, TARGET_REWARD
+from core.drone import Drone, VEL_SCALE
+from env.swarm_env import SwarmEnv, TARGET_REWARD
 from ml.meta.meta_adapter import MetaAdapter
 from ml.gnn.swarm_gnn import SwarmGNN
 from ml.transformer.mission_transformer import MissionTransformer

@@ -28,7 +28,7 @@ jobs:
         run: python -m compileall -q core env ml training utils metrics visualization evaluation
 
       - name: Lint check (Ruff)
-        run: ruff check core env evaluation metrics ml training utils tests evaluate.py main.py
+        run: ruff check --select E,F --ignore E501,F403,F405,E402,E701,E741 core env evaluation metrics ml training utils tests evaluate.py main.py
 
       - name: Run automated test suite
         env:

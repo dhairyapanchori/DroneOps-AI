@@ -10,7 +10,7 @@ from ml.marl.actor import SACActorNet
 from ml.meta.meta_adapter import MetaAdapter
 from ml.transformer.mission_transformer import MissionTransformer
 from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints
-from utils.config import ACTION_DIM, FUSED_DIM, NUM_DRONES, STATE_DIM
+from utils.config import ACTION_DIM, FUSED_DIM, STATE_DIM
 
 
 class ObsIdx:
@@ -126,7 +126,8 @@ class SACPolicy:
         checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
         allow_legacy_physics: bool = False,
     ):
-        import json, os
+        import json
+        import os
         meta_path = os.path.join(checkpoint_dir, "metadata.json")
         use_rep = True
         if os.path.exists(meta_path):

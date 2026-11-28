@@ -4,7 +4,6 @@ import os
 import json
 import numpy as np
 import pytest
-import torch
 import matplotlib
 matplotlib.use("Agg")
 
@@ -17,7 +16,6 @@ from ml.transformer.mission_transformer import MissionTransformer
 from ml.meta.meta_adapter import MetaAdapter
 from ml.planner.mission_planner import MissionPlanner
 from ml.planner.mission_state import MissionPhase
-from ml.planner.task import TaskStatus
 from training.trainer import Trainer
 from utils.checkpoints import save_checkpoints, load_checkpoints
 

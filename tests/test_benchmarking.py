@@ -10,7 +10,7 @@ import torch
 
 import utils.config as cfg
 from env.swarm_env import SwarmEnv
-from evaluation.benchmark import evaluate_policy, run_benchmark
+from evaluation.benchmark import run_benchmark
 from evaluation.policies import HeuristicPolicy, ObsIdx, RandomPolicy, SACPolicy
 from ml.gnn.swarm_gnn import SwarmGNN
 from ml.marl.actor import SACActorNet

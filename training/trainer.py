@@ -58,7 +58,6 @@ from ml.gnn.swarm_gnn import SwarmGNN
 from ml.transformer.mission_transformer import MissionTransformer
 from ml.meta.meta_adapter import MetaAdapter
 from ml.evolution.evolution_engine import EvolutionEngine
-from ml.planner.mission_planner import MissionPlanner
 from utils.replay_buffer import ReplayBuffer
 from utils.checkpoints import (
     DEFAULT_CHECKPOINT_DIR,
