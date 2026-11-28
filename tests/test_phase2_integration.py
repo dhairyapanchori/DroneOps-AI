@@ -38,7 +38,8 @@ def test_checkpoint_save_load_and_validation(tmp_path):
     trans2 = MissionTransformer(cfg.STATE_DIM)
     meta2 = MetaAdapter(cfg.STATE_DIM)
     loaded = load_checkpoints(ckpt_dir, actor2, gnn2, trans2, meta2)
-    assert set(loaded.keys()) == {"actor", "gnn", "trans", "meta"}
+    assert {"actor", "gnn", "trans", "meta"}.issubset(set(loaded.keys()))
+    assert loaded["is_legacy_physics"] is False
 
     # Missing dir raises FileNotFoundError
     with pytest.raises(FileNotFoundError):

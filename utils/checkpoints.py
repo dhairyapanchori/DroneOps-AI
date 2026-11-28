@@ -11,7 +11,16 @@ import json
 import os
 import torch
 
-from utils.config import ACTION_DIM, FUSED_DIM, NUM_DRONES, STATE_DIM
+from utils.config import (
+    ACTION_DIM,
+    DRONE_RADIUS,
+    FUSED_DIM,
+    NUM_DRONES,
+    OBSTACLE_BODY_RADIUS,
+    OBSTACLE_RADIUS,
+    PHYSICS_VERSION,
+    STATE_DIM,
+)
 
 DEFAULT_CHECKPOINT_DIR = "checkpoints"
 METADATA_FILENAME = "metadata.json"
@@ -26,13 +35,17 @@ CHECKPOINT_FILES = {
 
 
 def current_metadata() -> dict:
-    """Return architecture metadata for the current configuration."""
+    """Return architecture and physics metadata for the current configuration."""
     return {
         "version": 2,
+        "physics_version": PHYSICS_VERSION,
         "num_drones": NUM_DRONES,
         "state_dim": STATE_DIM,
         "action_dim": ACTION_DIM,
         "fused_dim": FUSED_DIM,
+        "drone_radius": DRONE_RADIUS,
+        "obstacle_radius": OBSTACLE_RADIUS,
+        "obstacle_body_radius": OBSTACLE_BODY_RADIUS,
     }
 
 
@@ -63,7 +76,7 @@ def save_checkpoints(
     return checkpoint_dir
 
 
-def _validate_metadata(checkpoint_dir: str) -> None:
+def _validate_metadata(checkpoint_dir: str, allow_legacy_physics: bool = False) -> dict:
     meta_path = os.path.join(checkpoint_dir, METADATA_FILENAME)
     if not os.path.exists(meta_path):
         raise ValueError(
@@ -86,6 +99,16 @@ def _validate_metadata(checkpoint_dir: str) -> None:
             f"({', '.join(mismatches)}). Retrain with `python main.py`."
         )
 
+    saved_phys = saved.get("physics_version", "pre_collision_legacy")
+    is_legacy_physics = saved_phys != PHYSICS_VERSION
+    if is_legacy_physics and not allow_legacy_physics:
+        raise ValueError(
+            f"Checkpoint in '{checkpoint_dir}' was trained under '{saved_phys}' "
+            f"(current environment uses '{PHYSICS_VERSION}'). "
+            "Retrain with `python main.py` or pass allow_legacy_physics=True for transfer evaluation."
+        )
+    return {"saved": saved, "is_legacy_physics": is_legacy_physics}
+
 
 def load_checkpoints(
     checkpoint_dir: str,
@@ -94,6 +117,7 @@ def load_checkpoints(
     trans,
     meta,
     critic=None,
+    allow_legacy_physics: bool = False,
 ) -> dict:
     """Validate metadata and load checkpoints into the provided networks.
 
@@ -106,13 +130,13 @@ def load_checkpoints(
             "Run `python main.py` to train and save checkpoints first."
         )
 
-    _validate_metadata(checkpoint_dir)
+    meta_info = _validate_metadata(checkpoint_dir, allow_legacy_physics=allow_legacy_physics)
 
     targets = {"actor": actor, "gnn": gnn, "trans": trans, "meta": meta}
     if critic is not None:
         targets["critic"] = critic
 
-    loaded = {}
+    loaded = {"is_legacy_physics": meta_info["is_legacy_physics"], "metadata": meta_info["saved"]}
     for key, net in targets.items():
         path = os.path.join(checkpoint_dir, CHECKPOINT_FILES[key])
         if not os.path.exists(path):

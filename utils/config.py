@@ -56,6 +56,17 @@ TASK_ALLOC_W_LOAD  = 0.3   # workload penalty  (discourages busy drones)
 # Drone health thresholds
 TASK_LOW_BATTERY   = 0.20  # energy below this → DroneStatus.LOW_BATTERY
 
+# ── Physics & Collision Geometry ──────────────────────────────────────
+WORLD_BOUND             = 12.0
+DRONE_RADIUS            = 0.35
+OBSTACLE_RADIUS         = 2.0    # soft proximity safety zone
+OBSTACLE_BODY_RADIUS    = 1.0    # solid physical obstacle core
+COLLISION_SAFETY_MARGIN = 0.01
+COLLISION_RESTITUTION   = 0.5
+COLLISION_PENALTY       = 1.5    # discrete penalty per new drone-obstacle contact
+DRONE_COLLISION_PENALTY = 1.0    # discrete penalty per new drone-drone contact
+PHYSICS_VERSION         = "collision_v1"
+
 # ── Demo & Testing ────────────────────────────────────────────────────
 # If True, accelerates curriculum progression for fast interview demonstrations
 # without altering the actual SAC or environment mechanics.

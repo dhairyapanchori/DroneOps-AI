@@ -29,16 +29,16 @@ spread, and drone failure rate (0→FAILURE_PROB). Starting easy lets SAC learn
 basic navigation before coordination and robustness pressures are added.
 """
 
+import math
 import numpy as np
-from core.drone import Drone
+from core.drone import Drone, _unit_vec
 from utils.config import *
 
-OBSTACLE_RADIUS  = 2.0
-TARGET_RADIUS    = 1.5
+TARGET_RADIUS = 1.5
 OBSTACLE_PENALTY = 0.4
-TARGET_REWARD    = 2.0
-ENERGY_WEIGHT    = 0.01
-COORD_BONUS      = 0.15
+TARGET_REWARD = 2.0
+ENERGY_WEIGHT = 0.01
+COORD_BONUS   = 0.15
 
 
 class SwarmEnv:
@@ -50,7 +50,8 @@ class SwarmEnv:
     rate) is derived from `curriculum_ep`, set externally by the trainer.
     """
 
-    def __init__(self):
+    def __init__(self, seed=None):
+        self.rng                    = np.random.default_rng(seed)
         self.drones                 = [Drone(i) for i in range(NUM_DRONES)]
         self.t                      = 0
         self.curriculum_ep          = 0   # set externally by trainer
@@ -60,6 +61,13 @@ class SwarmEnv:
         self.global_targets_reached = set()
         self.duplicate_visits       = 0
         self.obstacle_encounters    = 0
+        self.obstacle_collisions    = 0
+        self.drone_collisions       = 0
+        self.collision_penalties    = 0.0
+        self.collision_affected_drones = set()
+        self._active_obs_contacts   = set()
+        self._active_drone_contacts = set()
+        self._step_collision_penalties = np.zeros(NUM_DRONES, dtype=np.float32)
         self.failed_ids             = set()
         self.terminated             = np.zeros(NUM_DRONES, dtype=bool)
         self.truncated              = False
@@ -111,27 +119,36 @@ class SwarmEnv:
         obs, attempts = [], 0
         while len(obs) < n and attempts < 300:
             attempts += 1
-            c = np.random.uniform(-8, 8, 2)
+            c = self.rng.uniform(-8, 8, 2)
             if np.linalg.norm(c) < 4.0:
                 continue
             if any(np.linalg.norm(c - o) < 3.5 for o in obs):
                 continue
             obs.append(c)
         while len(obs) < n:
-            obs.append(np.random.uniform(-8, 8, 2))
+            obs.append(self.rng.uniform(-8, 8, 2))
         return np.array(obs)
 
-    def reset(self):
+    def reset(self, seed=None):
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
         for d in self.drones:
-            d.reset()
+            d.reset(rng=self.rng)
         self.t                      = 0
         self.obstacles              = self._place_obstacles()
         r                           = self._target_range()
-        self.targets                = np.random.uniform(-r, r, (self._n_targets(), 2))
+        self.targets                = self.rng.uniform(-r, r, (self._n_targets(), 2))
         self.targets_reached        = set()
         self.global_targets_reached = set()
         self.duplicate_visits       = 0
         self.obstacle_encounters    = 0
+        self.obstacle_collisions    = 0
+        self.drone_collisions       = 0
+        self.collision_penalties    = 0.0
+        self.collision_affected_drones = set()
+        self._active_obs_contacts   = set()
+        self._active_drone_contacts = set()
+        self._step_collision_penalties = np.zeros(NUM_DRONES, dtype=np.float32)
         self.failed_ids             = set()
         self.terminated             = np.zeros(NUM_DRONES, dtype=bool)
         self.truncated              = False
@@ -139,9 +156,9 @@ class SwarmEnv:
         fp = self._failure_prob()
         mf = self._max_failures()
         if fp > 0:
-            n_fail = min(np.random.binomial(NUM_DRONES, fp), mf)
+            n_fail = min(int(self.rng.binomial(NUM_DRONES, fp)), mf)
             if n_fail > 0:
-                for fid in np.random.choice(NUM_DRONES, n_fail, replace=False):
+                for fid in self.rng.choice(NUM_DRONES, n_fail, replace=False):
                     self.drones[int(fid)].alive = False
                     self.failed_ids.add(int(fid))
                     self.terminated[int(fid)] = True
@@ -203,17 +220,106 @@ class SwarmEnv:
             if not others or my_dist < min(others):
                 r += COORD_BONUS
 
-        # 3. Obstacle avoidance
+        # 3. Soft obstacle proximity penalty (near-obstacle != physical collision)
         for obs in self.obstacles:
             dist = float(np.linalg.norm(drone.pos - obs))
             if dist < OBSTACLE_RADIUS:
                 self.obstacle_encounters += 1
                 r -= OBSTACLE_PENALTY * (1.0 - dist / OBSTACLE_RADIUS)
 
-        # 4. Energy
+        # 4. Discrete collision penalty for new physical contacts this step
+        r -= float(self._step_collision_penalties[drone.id])
+
+        # 5. Energy
         r += drone.energy * ENERGY_WEIGHT
 
         return float(np.clip(r, -3.0, 8.0))
+
+    def _resolve_collisions(self):
+        """Resolve drone-obstacle and drone-drone physical collisions.
+
+        Uses bounded iterative passes for stability, symmetric pairwise
+        separation/impulse for drone-drone contacts, and contact tracking so
+        persistent contact does not multiply-count collision events.
+        """
+        self._step_collision_penalties.fill(0.0)
+        new_obs_contacts = set()
+        new_drone_contacts = set()
+
+        obs_min_dist = DRONE_RADIUS + OBSTACLE_BODY_RADIUS
+        drone_min_dist = 2.0 * DRONE_RADIUS
+
+        for _ in range(3):
+            # 1. Drone-obstacle physical collisions
+            if len(self.obstacles) > 0:
+                for d in self.drones:
+                    if not d.alive:
+                        continue
+                    for oi, obs in enumerate(self.obstacles):
+                        delta = d.pos - obs
+                        dist = float(np.linalg.norm(delta))
+                        if dist < obs_min_dist:
+                            if dist < 1e-8:
+                                n = -_unit_vec(d.vel)
+                                if np.linalg.norm(n) < 1e-8:
+                                    n = np.array([1.0, 0.0], dtype=np.float32)
+                            else:
+                                n = (delta / dist).astype(np.float32)
+                            d.pos = obs + n * (obs_min_dist + COLLISION_SAFETY_MARGIN)
+                            vn = float(np.dot(d.vel, n))
+                            if vn < 0.0:
+                                d.vel = d.vel - (1.0 + COLLISION_RESTITUTION) * vn * n
+                            d.clamp_to_bounds()
+                            new_obs_contacts.add((d.id, oi))
+
+            # 2. Symmetric drone-drone physical collisions
+            alive = [d for d in self.drones if d.alive]
+            for idx_i in range(len(alive)):
+                for idx_j in range(idx_i + 1, len(alive)):
+                    di, dj = alive[idx_i], alive[idx_j]
+                    delta = dj.pos - di.pos
+                    dist = float(np.linalg.norm(delta))
+                    if dist < drone_min_dist:
+                        if dist < 1e-8:
+                            angle = ((di.id * 7 + dj.id * 13) % 360) * (math.pi / 180.0)
+                            n = np.array([math.cos(angle), math.sin(angle)], dtype=np.float32)
+                        else:
+                            n = (delta / dist).astype(np.float32)
+                        half_sep = 0.5 * ((drone_min_dist - dist) + COLLISION_SAFETY_MARGIN)
+                        di.pos = di.pos - n * half_sep
+                        dj.pos = dj.pos + n * half_sep
+                        di.clamp_to_bounds()
+                        dj.clamp_to_bounds()
+
+                        rel_vel = dj.vel - di.vel
+                        vn = float(np.dot(rel_vel, n))
+                        if vn < 0.0:
+                            imp = 0.5 * (1.0 + COLLISION_RESTITUTION) * vn * n
+                            di.vel = di.vel + imp
+                            dj.vel = dj.vel - imp
+
+                        pair = (min(di.id, dj.id), max(di.id, dj.id))
+                        new_drone_contacts.add(pair)
+
+        # Count only newly initiated contacts this step
+        fresh_obs = new_obs_contacts - self._active_obs_contacts
+        for did, _ in fresh_obs:
+            self.obstacle_collisions += 1
+            self.collision_affected_drones.add(did)
+            self._step_collision_penalties[did] += COLLISION_PENALTY
+            self.collision_penalties += COLLISION_PENALTY
+
+        fresh_drones = new_drone_contacts - self._active_drone_contacts
+        for id_a, id_b in fresh_drones:
+            self.drone_collisions += 1
+            self.collision_affected_drones.add(id_a)
+            self.collision_affected_drones.add(id_b)
+            self._step_collision_penalties[id_a] += DRONE_COLLISION_PENALTY
+            self._step_collision_penalties[id_b] += DRONE_COLLISION_PENALTY
+            self.collision_penalties += 2.0 * DRONE_COLLISION_PENALTY
+
+        self._active_obs_contacts = new_obs_contacts
+        self._active_drone_contacts = new_drone_contacts
 
     def step(self, actions):
         """Advance one timestep. Returns (states, rewards, done).
@@ -225,6 +331,8 @@ class SwarmEnv:
             d.step(a)
             if not d.alive and d.id not in self.failed_ids:
                 self.failed_ids.add(d.id)
+
+        self._resolve_collisions()
 
         rewards = np.array([self._reward(d) for d in self.drones], dtype=np.float32)
         self.t += 1
@@ -238,11 +346,18 @@ class SwarmEnv:
         """Return structured per-episode metrics for logging and dashboards."""
         n_targets = max(1, len(self.targets))
         unique_cov = len(self.global_targets_reached) / n_targets
+        total_col = self.obstacle_collisions + self.drone_collisions
         return {
             "unique_target_coverage": unique_cov,
             "target_completion_rate": unique_cov,
             "duplicate_visits": self.duplicate_visits,
             "obstacle_encounters": self.obstacle_encounters,
+            "obstacle_collisions": self.obstacle_collisions,
+            "drone_collisions": self.drone_collisions,
+            "total_collisions": total_col,
+            "collision_penalties": self.collision_penalties,
+            "collision_affected_drones": len(self.collision_affected_drones),
+            "collision_free": total_col == 0,
             "mean_energy": float(np.mean([d.energy for d in self.drones])),
             "drones_failed": len(self.failed_ids),
             "mission_success": len(self.global_targets_reached) == len(self.targets) and len(self.targets) > 0,

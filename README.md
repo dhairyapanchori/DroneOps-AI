@@ -52,13 +52,18 @@ flowchart TD
 
 ---
 
-## 4. Simulation Environment & Drone Behaviour
+## 4. Simulation Environment & Collision Physics
 
-- **Arena**: $[-12, 12]^2$ 2D square world with damped boundary wall bounces (`0.5×` velocity reflection).
-- **Kinematics**: Each drone is a 2D point mass (`core/drone.py`). Acceleration `action[:2]` is scaled by `0.2`, added to velocity, and clipped to `[-3.0, 3.0]` per axis.
-- **Energy**: Each step drains `||action||_2 * 0.001` from initial energy `1.0`. Energy reaching `0.0` permanently disables the drone (`alive = False`).
-- **Obstacles**: Soft circular penalty zones (`OBSTACLE_RADIUS = 2.0`), rejection-sampled away from the origin and each other.
-- **Failures**: Binomial pre-episode failure injection scaled by the curriculum phase.
+- **Arena & Boundary Collisions**: $[-12, 12]^2$ 2D square world (`WORLD_BOUND = 12.0`). Each drone has physical radius `DRONE_RADIUS = 0.35`, so drone centres are clamped to `±(WORLD_BOUND - DRONE_RADIUS)` with damped velocity reflection (`COLLISION_RESTITUTION = 0.5`), including corner collisions.
+- **Kinematics & Energy**: Each drone is a 2D circular rigid-kinematics body (`core/drone.py`). Acceleration `action[:2]` is scaled by `0.2`, added to velocity, and clipped to `[-3.0, 3.0]` per axis. Each step drains `||action||_2 * 0.001` from initial energy `1.0`; reaching `0.0` permanently disables the drone (`alive = False`).
+- **Obstacle Proximity vs. Physical Collisions**:
+  - **Near-obstacle proximity zone** (`OBSTACLE_RADIUS = 2.0`): entering `< 2.0` triggers a linear soft proximity penalty (`OBSTACLE_PENALTY = 0.4`) and increments `obstacle_encounters`.
+  - **Solid physical obstacle core** (`OBSTACLE_BODY_RADIUS = 1.0`): geometric contact (`dist < DRONE_RADIUS + OBSTACLE_BODY_RADIUS = 1.35`) resolves penetration outward (preserving tangential velocity and reflecting inward normal velocity), handles exact-centre overlaps without NaN, increments `obstacle_collisions` once per new contact, and applies `COLLISION_PENALTY = 1.5`.
+- **Drone-to-Drone Collisions**: Pairwise geometric overlap (`dist < 2 * DRONE_RADIUS = 0.70`) is resolved symmetrically across both drones over bounded iterative passes (`COLLISION_SAFETY_MARGIN = 0.01`) with deterministic fallback separation for exact overlaps, velocity impulse reflection, and `DRONE_COLLISION_PENALTY = 1.0` per new contact.
+- **Sustained Contact Deduplication**: Active obstacle and drone contacts are tracked across steps so resting contact does not repeatedly count new collision events or multiply-penalize every frame.
+- **Failures & Reproducibility**: Binomial pre-episode failure injection scaled by the curriculum phase, using an environment-owned `np.random.Generator` (`SwarmEnv(seed=...)`).
+
+> **Safety Note:** Physical collision response resolves overlaps after movement and penalizes contacts; it does **not** guarantee collision-free navigation.
 
 ---
 
@@ -116,7 +121,7 @@ $$r_i = \text{clip}\!\left(\sum_{t \notin \mathcal{G}} \frac{1}{1 + d_{i,t}} + 2
 
 - **Global First-Touch Bonus**: `+2.0` is awarded **once per target globally** to the first drone reaching `TARGET_RADIUS = 1.5`, eliminating multi-drone target farming.
 - **Uncovered-Target Shaping & Coordination**: Proximity and closest-drone bonuses apply only to uncovered targets $\notin \mathcal{G}$, encouraging the swarm to split across targets.
-- **Tracked Episode Metrics** (`SwarmEnv.episode_metrics()` / `Metrics`): `unique_target_coverage`, `target_completion_rate`, `duplicate_visits`, `obstacle_encounters`, `mean_energy`, `drones_failed`, `mission_success`, and `coordination`.
+- **Tracked Episode Metrics** (`SwarmEnv.episode_metrics()` / `Metrics`): `unique_target_coverage`, `target_completion_rate`, `duplicate_visits`, `obstacle_encounters`, `obstacle_collisions`, `drone_collisions`, `total_collisions`, `collision_penalties`, `collision_affected_drones`, `collision_free`, `mean_energy`, `drones_failed`, `mission_success`, and `coordination`.
 
 ---
 
@@ -167,14 +172,36 @@ checkpoints/
 ├── gnn_trained.pth
 ├── trans_trained.pth
 ├── meta_trained.pth
-└── metadata.json       # {"version": 2, "num_drones": 6, "state_dim": 19, "action_dim": 2, "fused_dim": 147}
+└── metadata.json       # includes version=2, physics_version="collision_v1", dims, and radii
 ```
 
-`utils/checkpoints.py` validates `metadata.json` and tensor shapes on load, raising a clear error if checkpoints are missing or incompatible. Legacy root-level `*_trained.pth` files (16-dim state, 4-dim action) are preserved for reference and are not silently loaded.
+`utils/checkpoints.py` validates `metadata.json` (architecture dimensions and `physics_version`) and tensor shapes on load, raising a clear error if checkpoints are missing, dimension-mismatched, or trained under older pre-collision physics (`allow_legacy_physics=True` enables explicit transfer evaluation). Legacy root-level `*_trained.pth` files (16-dim state, 4-dim action) are preserved for reference and are never silently loaded.
 
 ---
 
-## 14. Installation
+## 14. Policy Benchmarking (`evaluate.py`)
+
+`evaluate.py` compares three policies under identical Phase-3 scenarios (`curriculum_ep = 225`) using fixed environment-owned seeds (`1000..1029` by default):
+
+1. **Random Policy** (`evaluation/policies.py`): seeded uniform continuous actions in `[-1, 1]^2` with dead-drone masking.
+2. **Heuristic Policy** (`evaluation/policies.py`): local observation-based controller combining target attraction, obstacle repulsion, neighbour separation, and velocity damping.
+3. **Trained SAC Policy** (`evaluation/policies.py`): deterministic squashed policy mean (`actor.deterministic`) using validated checkpoints and the masked MetaAdapter + GNN + Transformer fusion pipeline under `torch.inference_mode()` (never falls back to random weights if checkpoints are missing).
+
+### Running Evaluation & Generating Plots
+
+```bash
+python evaluate.py --episodes 30 --seed-start 1000
+```
+
+Outputs are saved to `reports/benchmarks/`:
+- `per_episode_results.csv` (all 15 mission, safety, and energy metrics per episode)
+- `summary_metrics.json` (mean, median, std, and 95% confidence interval per policy)
+- `benchmark_report.md` (summary comparison table)
+- 6 comparison plots (`avg_reward_comparison.png`, `mission_success_rate_comparison.png`, `target_coverage_comparison.png`, `obstacle_collision_comparison.png`, `drone_collision_comparison.png`, `remaining_energy_comparison.png`)
+
+---
+
+## 15. Installation
 
 ```bash
 git clone https://github.com/dhairyapanchori/DroneOps-AI.git
@@ -193,17 +220,17 @@ Requires **Python 3.10+** (CPU supported; no GPU required).
 
 ---
 
-## 15. How to Start Training
+## 16. How to Start Training
 
 ```bash
 python main.py
 ```
 
-Trains for `MAX_EPISODES = 500` episodes, opens the Training Dashboard, and saves validated checkpoints to `checkpoints/`.
+Trains for `MAX_EPISODES = 500` episodes under `collision_v1` physics, opens the Training Dashboard, and saves validated checkpoints to `checkpoints/`. (Because collision physics alters transition dynamics, retrain with `python main.py` after upgrading from pre-collision checkpoints.)
 
 ---
 
-## 16. How to Launch Each Dashboard
+## 17. How to Launch Each Dashboard
 
 - **Mission Control Center** (requires trained checkpoints in `checkpoints/`):
   ```bash
@@ -216,7 +243,7 @@ Trains for `MAX_EPISODES = 500` episodes, opens the Training Dashboard, and save
 
 ---
 
-## 17. How to Run Tests
+## 18. How to Run Tests
 
 ```bash
 python -m pytest -v
@@ -224,18 +251,22 @@ python -m pytest -v
 
 ---
 
-## 18. Project Directory Structure
+## 19. Project Directory Structure
 
 ```
 drone-swarm/
 ├── main.py                         # Training + TrainingDashboard entry point
+├── evaluate.py                     # Multi-policy benchmark CLI
 ├── run_dashboard.py                # Mission Control evaluation entry point
 ├── swarm_dashboard_demo.py         # 7-scene showcase demo
 ├── requirements.txt
 ├── core/
-│   └── drone.py                    # 2D point-mass kinematics, energy, 19-dim obs
+│   └── drone.py                    # 2D circular kinematics, energy, 19-dim obs
 ├── env/
-│   └── swarm_env.py                # SwarmEnv, curriculum, rewards, episode metrics
+│   └── swarm_env.py                # SwarmEnv, collision physics, curriculum, rewards
+├── evaluation/
+│   ├── policies.py                 # RandomPolicy, HeuristicPolicy, SACPolicy
+│   └── benchmark.py                # Fair evaluator, stats (CI95), CSV/JSON/MD/plots
 ├── ml/
 │   ├── marl/
 │   │   ├── actor.py                # SAC tanh-Gaussian actor
@@ -252,23 +283,23 @@ drone-swarm/
 ├── training/
 │   └── trainer.py                  # SAC + critic-driven representation training
 ├── utils/
-│   ├── config.py                   # Central configuration
-│   ├── checkpoints.py              # Versioned save/load & dimension validation
+│   ├── config.py                   # Central configuration (incl. collision geometry)
+│   ├── checkpoints.py              # Versioned save/load & physics/dim validation
 │   └── replay_buffer.py            # Uniform swarm transition replay buffer
 ├── metrics/
 │   └── logger.py                   # Per-episode metrics logger
 ├── visualization/
 │   ├── training_dashboard.py       # PySide6/PyQtGraph RL dashboard
 │   └── swarm_dashboard.py          # Matplotlib Mission Control Center
-└── tests/                          # Automated unit & integration test suite
+└── tests/                          # Automated unit, physics, benchmark & integration tests
 ```
 
 ---
 
-## 19. Current Limitations & Future Improvements
+## 20. Current Limitations & Future Improvements
 
+- **Retraining Required for Collision-Aware SAC**: A fresh 500-episode `python main.py` run is required to produce `collision_v1` SAC checkpoints in `checkpoints/` before SAC can be included in `evaluate.py` benchmarks.
+- **Physical Response vs. Predictive Avoidance**: Collision handling resolves overlaps and penalizes contacts; it does not guarantee collision-free navigation.
 - **Advisory Planner**: `MissionPlanner` task assignments are not yet conditioned into the SAC Actor's observation or reward; drones coordinate purely via learned observations, GNN/Transformer context, and the closest-drone coordination reward.
-- **Checkpoints**: Because the observation/action spaces were corrected to `(19, 2)`, users must run `python main.py` to generate compatible v2 checkpoints in `checkpoints/` (legacy root `*_trained.pth` files are incompatible).
-- **2D Point-Mass Physics**: No aerodynamic drag, wind disturbances, or physical drone-to-drone collision impulses.
-- **Fixed Swarm Size**: `NUM_DRONES = 6` is fixed across environment and replay buffer flattening.
+- **2D Kinematics & Fixed Swarm Size**: No aerodynamic drag or wind disturbances; `NUM_DRONES = 6` is fixed across environment and replay buffer flattening.
 - **Future Work**: Goal-conditioned policy integration with `TaskCoordinationEngine`, distance-thresholded sparse GNN adjacency, and vectorized multi-env training.

@@ -17,8 +17,8 @@ Design notes
 """
 
 import numpy as np
+from utils.config import WORLD_BOUND, DRONE_RADIUS, COLLISION_RESTITUTION
 
-WORLD_BOUND = 12.0   # hard wall — drones cannot go beyond this
 POS_SCALE   = WORLD_BOUND
 VEL_SCALE   = 3.0    # matches velocity clip [-3.0, 3.0]
 DIST_SCALE  = WORLD_BOUND * 2
@@ -39,12 +39,26 @@ class Drone:
         self.id = i
         self.reset()
 
-    def reset(self):
+    def reset(self, rng=None):
         """Respawn at a random position with zero velocity and full energy."""
-        self.pos    = np.random.uniform(-8, 8, 2)
+        gen = rng if rng is not None else np.random
+        self.pos    = gen.uniform(-8, 8, 2)
         self.vel    = np.zeros(2)
         self.energy = 1.0
         self.alive  = True
+
+    def clamp_to_bounds(self):
+        """Enforce radius-adjusted hard boundary walls with damped bounce."""
+        limit = WORLD_BOUND - DRONE_RADIUS
+        for axis in range(2):
+            if self.pos[axis] > limit:
+                self.pos[axis] = limit
+                if self.vel[axis] > 0:
+                    self.vel[axis] = -abs(self.vel[axis]) * COLLISION_RESTITUTION
+            elif self.pos[axis] < -limit:
+                self.pos[axis] = -limit
+                if self.vel[axis] < 0:
+                    self.vel[axis] = abs(self.vel[axis]) * COLLISION_RESTITUTION
 
     def step(self, action):
         """Apply one control step: accelerate, move, bounce off walls, drain energy.
@@ -62,14 +76,8 @@ class Drone:
         self.vel = np.clip(self.vel + ctrl * 0.2, -3.0, 3.0)
         self.pos = self.pos + self.vel
 
-        # ── Hard boundary walls — bounce and clamp ─────────────────
-        for axis in range(2):
-            if self.pos[axis] > WORLD_BOUND:
-                self.pos[axis] = WORLD_BOUND
-                self.vel[axis] = -abs(self.vel[axis]) * 0.5   # damped bounce
-            elif self.pos[axis] < -WORLD_BOUND:
-                self.pos[axis] = -WORLD_BOUND
-                self.vel[axis] =  abs(self.vel[axis]) * 0.5
+        # ── Hard boundary walls — radius-adjusted bounce and clamp ──
+        self.clamp_to_bounds()
 
         self.energy = max(0.0, self.energy - float(np.linalg.norm(ctrl)) * 0.001)
         if self.energy <= 0.0:
@@ -90,11 +98,11 @@ class Drone:
         alive_neighbors = [n for n in neighbors if n.alive]
         if alive_neighbors:
             n_pairs = sorted(
-                (float(np.linalg.norm(self.pos - n.pos)), n.pos)
-                for n in alive_neighbors
+                ((float(np.linalg.norm(self.pos - n.pos)), n.id, n.pos) for n in alive_neighbors),
+                key=lambda item: (item[0], item[1]),
             )
-            n_dist = [min(d / DIST_SCALE, 1.0) for d, _ in n_pairs[:5]]
-            nearest_n_dir = _unit_vec(n_pairs[0][1] - self.pos)
+            n_dist = [min(d / DIST_SCALE, 1.0) for d, _, _ in n_pairs[:5]]
+            nearest_n_dir = _unit_vec(n_pairs[0][2] - self.pos)
         else:
             n_dist = []
             nearest_n_dir = np.zeros(2, dtype=np.float32)

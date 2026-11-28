@@ -1,0 +1,216 @@
+"""Fair multi-policy benchmark runner, statistical summary, and plot generator."""
+
+import csv
+import json
+import math
+import os
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+from env.swarm_env import SwarmEnv
+from utils.config import NUM_DRONES, PHYSICS_VERSION
+
+
+METRIC_KEYS = [
+    "mission_success",
+    "unique_target_coverage",
+    "targets_completed",
+    "duplicate_visits",
+    "episode_reward",
+    "obstacle_collisions",
+    "drone_collisions",
+    "total_collisions",
+    "collision_free",
+    "near_obstacle_encounters",
+    "drones_failed",
+    "remaining_energy",
+    "energy_consumed",
+    "episode_duration",
+    "surviving_drones",
+]
+
+
+def _stats(values: list[float]) -> dict:
+    arr = np.asarray(values, dtype=np.float64)
+    n = len(arr)
+    mean = float(np.mean(arr)) if n > 0 else 0.0
+    median = float(np.median(arr)) if n > 0 else 0.0
+    std = float(np.std(arr, ddof=1)) if n > 1 else 0.0
+    ci95 = float(1.96 * std / math.sqrt(n)) if n > 1 else 0.0
+    return {
+        "mean": round(mean, 4),
+        "median": round(median, 4),
+        "std": round(std, 4),
+        "ci95": round(ci95, 4),
+    }
+
+
+def evaluate_policy(
+    policy,
+    seeds: list[int],
+    curriculum_ep: int = 225,
+) -> list[dict]:
+    """Evaluate `policy` across `seeds` at fixed curriculum difficulty."""
+    env = SwarmEnv()
+    env.curriculum_ep = curriculum_ep
+    records = []
+
+    for seed in seeds:
+        s = env.reset(seed=seed)
+        policy.reset(seed=seed)
+        ep_reward = 0.0
+        done = False
+
+        while not done:
+            actions = policy.act(s)
+            s, rewards, done = env.step(actions)
+            ep_reward += float(np.mean(rewards))
+
+        m = env.episode_metrics()
+        rem_energy = m["mean_energy"]
+        records.append({
+            "policy": policy.name,
+            "seed": seed,
+            "mission_success": 1.0 if m["mission_success"] else 0.0,
+            "unique_target_coverage": float(m["unique_target_coverage"]),
+            "targets_completed": float(len(env.global_targets_reached)),
+            "duplicate_visits": float(m["duplicate_visits"]),
+            "episode_reward": float(ep_reward),
+            "obstacle_collisions": float(m["obstacle_collisions"]),
+            "drone_collisions": float(m["drone_collisions"]),
+            "total_collisions": float(m["total_collisions"]),
+            "collision_free": 1.0 if m["collision_free"] else 0.0,
+            "near_obstacle_encounters": float(m["obstacle_encounters"]),
+            "drones_failed": float(m["drones_failed"]),
+            "remaining_energy": float(rem_energy),
+            "energy_consumed": float(1.0 - rem_energy),
+            "episode_duration": float(env.t),
+            "surviving_drones": float(NUM_DRONES - m["drones_failed"]),
+        })
+
+    return records
+
+
+def _save_plots(summary: dict, output_dir: str) -> list[str]:
+    policies = list(summary.keys())
+    colors = ["#64748b", "#3b82f6", "#10b981"][:len(policies)]
+
+    plot_specs = [
+        ("episode_reward", "Average Episode Reward", "Reward", "avg_reward_comparison.png", 1.0),
+        ("mission_success", "Mission Success Rate (%)", "Success Rate (%)", "mission_success_rate_comparison.png", 100.0),
+        ("unique_target_coverage", "Unique Target Coverage (%)", "Coverage (%)", "target_coverage_comparison.png", 100.0),
+        ("obstacle_collisions", "Drone-Obstacle Collisions per Episode", "Collisions", "obstacle_collision_comparison.png", 1.0),
+        ("drone_collisions", "Drone-Drone Collisions per Episode", "Collisions", "drone_collision_comparison.png", 1.0),
+        ("remaining_energy", "Remaining Energy at Episode End", "Mean Energy", "remaining_energy_comparison.png", 1.0),
+    ]
+
+    saved_paths = []
+    for key, title, ylabel, fname, scale in plot_specs:
+        means = [summary[p][key]["mean"] * scale for p in policies]
+        errs  = [summary[p][key]["ci95"] * scale for p in policies]
+
+        fig, ax = plt.subplots(figsize=(6.5, 4.0), dpi=130)
+        bars = ax.bar(policies, means, yerr=errs, capsize=5, color=colors, edgecolor="#1e293b")
+        ax.set_title(title, fontsize=11, fontweight="bold")
+        ax.set_ylabel(ylabel)
+        ax.grid(axis="y", alpha=0.3)
+        for bar, val in zip(bars, means):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                bar.get_height(),
+                f"{val:.2f}",
+                ha="center",
+                va="bottom",
+                fontsize=9,
+            )
+        fig.tight_layout()
+        out_path = os.path.join(output_dir, fname)
+        fig.savefig(out_path)
+        plt.close(fig)
+        saved_paths.append(out_path)
+    return saved_paths
+
+
+def run_benchmark(
+    policies: list,
+    episodes: int = 30,
+    seed_start: int = 1000,
+    curriculum_ep: int = 225,
+    output_dir: str = "reports/benchmarks",
+    sac_status: str = "Evaluated",
+) -> dict:
+    """Run fair multi-policy benchmark and save CSV, JSON, Markdown, and PNG plots."""
+    os.makedirs(output_dir, exist_ok=True)
+    seeds = [seed_start + i for i in range(episodes)]
+
+    all_records = []
+    summary = {}
+    for pol in policies:
+        recs = evaluate_policy(pol, seeds, curriculum_ep=curriculum_ep)
+        all_records.extend(recs)
+        summary[pol.name] = {k: _stats([r[k] for r in recs]) for k in METRIC_KEYS}
+
+    # 1. Per-episode CSV
+    csv_path = os.path.join(output_dir, "per_episode_results.csv")
+    fieldnames = ["policy", "seed"] + METRIC_KEYS
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(all_records)
+
+    # 2. Aggregated JSON
+    json_payload = {
+        "physics_version": PHYSICS_VERSION,
+        "episodes": episodes,
+        "seed_start": seed_start,
+        "seeds": seeds,
+        "curriculum_ep": curriculum_ep,
+        "sac_status": sac_status,
+        "summary": summary,
+    }
+    json_path = os.path.join(output_dir, "summary_metrics.json")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(json_payload, f, indent=2)
+
+    # 3. Plots
+    plots = _save_plots(summary, output_dir)
+
+    # 4. Markdown Report
+    md_path = os.path.join(output_dir, "benchmark_report.md")
+    lines = [
+        "# DroneOps AI — Policy Benchmark Report",
+        "",
+        f"- **Physics Version:** `{PHYSICS_VERSION}`",
+        f"- **Episodes per Policy:** `{episodes}` (seeds `{seed_start}`..`{seed_start + episodes - 1}`)",
+        f"- **Evaluation Difficulty:** Curriculum Phase 3 (`curriculum_ep = {curriculum_ep}`)",
+        f"- **SAC Status:** {sac_status}",
+        "",
+        "## Summary Comparison (Mean ± 95% CI)",
+        "",
+        "| Policy | Success Rate | Target Coverage | Avg Reward | Obstacle Collisions | Drone Collisions | Collision-Free Ep | Remaining Energy | Surviving Drones |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for pname, s in summary.items():
+        lines.append(
+            f"| {pname} "
+            f"| {s['mission_success']['mean']*100:.1f}% ± {s['mission_success']['ci95']*100:.1f}% "
+            f"| {s['unique_target_coverage']['mean']*100:.1f}% ± {s['unique_target_coverage']['ci95']*100:.1f}% "
+            f"| {s['episode_reward']['mean']:.2f} ± {s['episode_reward']['ci95']:.2f} "
+            f"| {s['obstacle_collisions']['mean']:.2f} ± {s['obstacle_collisions']['ci95']:.2f} "
+            f"| {s['drone_collisions']['mean']:.2f} ± {s['drone_collisions']['ci95']:.2f} "
+            f"| {s['collision_free']['mean']*100:.1f}% "
+            f"| {s['remaining_energy']['mean']:.3f} ± {s['remaining_energy']['ci95']:.3f} "
+            f"| {s['surviving_drones']['mean']:.2f} |"
+        )
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+    return {
+        "summary": summary,
+        "csv_path": csv_path,
+        "json_path": json_path,
+        "md_path": md_path,
+        "plots": plots,
+    }
