@@ -705,7 +705,7 @@ class TrainingDashboard:
             if len(buf) > 1:
                 # Get history up to current frame for drawing trails
                 hist = buf[:self._playback_frame+1]
-                for i in range(6):
+                for i in range(cfg.NUM_DRONES):
                     if i < len(frame["drones"]):
                         pts = [h["drones"][i][0] for h in hist]
                         x = [p[0] for p in pts]
@@ -790,6 +790,14 @@ class TrainingDashboard:
             
             coord = metrics.coordination[-1] if hasattr(metrics, "coordination") and metrics.coordination else 0
             self.h_coordination.append(coord * 100) # scale to 100 for plot
+            if hasattr(metrics, "mission_successes") and metrics.mission_successes:
+                recent_succ = metrics.mission_successes[-20:]
+                succ_rate = sum(recent_succ) / len(recent_succ) * 100
+            else:
+                recent_coords = self.h_coordination[-20:]
+                succ_rate = sum(1 for c in recent_coords if c >= 99.9) / max(1, len(recent_coords)) * 100
+            self.h_success_rate.append(succ_rate)
+            self.h_buffer.append(len(trainer.buf) if hasattr(trainer, "buf") else 0)
             
         # Update replay history combo
         with self._telemetry_lock:
@@ -820,11 +828,7 @@ class TrainingDashboard:
             else:
                 self._history_combo.setCurrentIndex(0)
                 
-            self._history_combo.blockSignals(False)            
-            recent_coords = self.h_coordination[-20:]
-            succ_rate = sum(1 for c in recent_coords if c >= 99.9) / max(1, len(recent_coords)) * 100
-            self.h_success_rate.append(succ_rate)
-            self.h_buffer.append(len(trainer.buf) if hasattr(trainer, "buf") else 0)
+            self._history_combo.blockSignals(False)
 
         # Update Header
         max_ep = getattr(cfg, "MAX_EPISODES", 500)

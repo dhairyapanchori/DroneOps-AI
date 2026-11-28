@@ -54,6 +54,7 @@ from ml.meta.meta_adapter import MetaAdapter
 from ml.evolution.evolution_engine import EvolutionEngine
 from ml.planner.mission_planner import MissionPlanner
 from utils.replay_buffer import ReplayBuffer
+from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, save_checkpoints
 from utils.config import *
 from metrics.logger import Metrics
 
@@ -78,29 +79,36 @@ class Trainer:
         for p in self.critic_target.parameters():
             p.requires_grad = False
 
-        # Representation networks — frozen during training
-        # Shared between actor and critic; updating them couples the two
-        # and causes circular instability. Fixed weights = stable critic targets.
+        # Representation networks — trained end-to-end via the Critic loss.
+        # Detaching fused features in the Actor update prevents Actor/Critic
+        # gradient tug-of-war, while Polyak-averaged target encoders keep
+        # Bellman targets stationary.
         self.gnn   = SwarmGNN(STATE_DIM)
         self.trans = MissionTransformer(STATE_DIM)
         self.meta  = MetaAdapter(STATE_DIM)
 
-        for net in [self.gnn, self.trans, self.meta]:
-            for p in net.parameters():
-                p.requires_grad = False   # frozen
-
         self.gnn_target   = copy.deepcopy(self.gnn)
         self.trans_target = copy.deepcopy(self.trans)
         self.meta_target  = copy.deepcopy(self.meta)
+        for net in [self.gnn_target, self.trans_target, self.meta_target]:
+            for p in net.parameters():
+                p.requires_grad = False
 
         # Temperature (alpha) — learnable, starts at 0.2, minimum 0.05
         self.log_alpha     = torch.tensor(np.log(0.2), requires_grad=True)
         self.alpha_min     = 0.05
         self.target_entropy = torch.tensor(TARGET_ENTROPY)
 
-        # Optimisers — actor head only (representation networks are frozen)
+        # Optimisers — critic co-trains the representation encoders; actor uses detached features
+        self._rep_params = (
+            list(self.meta.parameters())
+            + list(self.gnn.parameters())
+            + list(self.trans.parameters())
+        )
         self.actor_opt  = torch.optim.Adam(self.actor.parameters(), lr=LR_ACTOR)
-        self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=LR_CRITIC)
+        self.critic_opt = torch.optim.Adam(
+            list(self.critic.parameters()) + self._rep_params, lr=LR_CRITIC
+        )
         self.alpha_opt  = torch.optim.Adam([self.log_alpha], lr=LR_ALPHA)
 
         self.evo            = EvolutionEngine(self.actor, pop_size=EVOLVE_POP, sigma=EVOLVE_SIGMA)
@@ -126,14 +134,16 @@ class Trainer:
 
     # ── Fusion pipeline ───────────────────────────────────────────────
 
-    def _fuse(self, s_t, meta_net, gnn_net, trans_net):
+    def _fuse(self, s_t, meta_net, gnn_net, trans_net, mask=None):
         """Build the fused per-drone embedding: [adapted | gnn | transformer].
 
         s_t: (N, STATE_DIM) or (B, N, STATE_DIM) → same leading dims, FUSED_DIM.
         """
-        adapted = meta_net(s_t)
-        gnn_ctx = gnn_net(adapted)
-        mission = trans_net(adapted)
+        if mask is None:
+            mask = s_t[..., 5] > 0.5
+        adapted = meta_net(s_t, mask=mask)
+        gnn_ctx = gnn_net(adapted, mask=mask)
+        mission = trans_net(adapted, mask=mask)
         return torch.cat([adapted, gnn_ctx, mission], dim=-1)
 
     def _soft_update(self, online, target):
@@ -181,14 +191,15 @@ class Trainer:
 
         self.critic_opt.zero_grad()
         c_loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(
+            list(self.critic.parameters()) + self._rep_params, 1.0
+        )
         self.critic_opt.step()
 
-        # ── Actor update ──────────────────────────────────────────────
-        fused_s2 = self._fuse(s_r, self.meta, self.gnn, self.trans
-                               ).view(B * N, FUSED_DIM)
-        a_new, logp_new = self.actor.sample(fused_s2)
-        q1_new = self.critic.q1_only(fused_s2, a_new)
+        # ── Actor update (uses detached representation features) ────────
+        fused_s_det = fused_s.detach()
+        a_new, logp_new = self.actor.sample(fused_s_det)
+        q1_new = self.critic.q1_only(fused_s_det, a_new)
 
         # SAC actor loss: minimise (alpha * log_pi - Q)
         # This has a natural fixed point — no unbounded drift
@@ -203,36 +214,43 @@ class Trainer:
         # Automatically adjust entropy: if policy is too deterministic,
         # raise alpha to encourage exploration; if too random, lower it.
         with torch.no_grad():
-            _, logp_new2 = self.actor.sample(fused_s2)
+            _, logp_new2 = self.actor.sample(fused_s_det)
         alpha_loss = (-self.log_alpha * (logp_new2 + self.target_entropy)).mean()
 
         self.alpha_opt.zero_grad()
         alpha_loss.backward()
         self.alpha_opt.step()
 
-        # Soft-update critic target only (representation nets are frozen, targets = online)
+        # Soft-update critic and target representation encoders
         self._soft_update(self.critic, self.critic_target)
+        self._soft_update(self.meta,   self.meta_target)
+        self._soft_update(self.gnn,    self.gnn_target)
+        self._soft_update(self.trans,  self.trans_target)
 
         return c_loss.item() / 2, a_loss.item(), self.alpha.item(), alpha_loss.item()
 
     # ── Evolution fitness rollout ─────────────────────────────────────
 
-    def _fitness(self, actor):
-        """Roll out `actor` deterministically for one episode; return mean reward.
+    def _fitness(self, actor, n_eval=3):
+        """Roll out `actor` deterministically over `n_eval` episodes; return mean reward.
 
-        Used by the EvolutionEngine to score mutated actor candidates.
+        Averaging across multiple resets prevents a single lucky spawn from
+        overwriting a stronger SAC policy.
         """
-        s    = self.env.reset()
-        ep_r = 0.0
-        done = False
-        while not done:
-            with torch.no_grad():
-                fused = self._fuse(torch.FloatTensor(s),
-                                   self.meta, self.gnn, self.trans)
-                a = actor.deterministic(fused).numpy()
-            s, r, done = self.env.step(a)
-            ep_r += r.mean()
-        return ep_r
+        total_r = 0.0
+        for _ in range(n_eval):
+            s    = self.env.reset()
+            ep_r = 0.0
+            done = False
+            while not done:
+                with torch.no_grad():
+                    fused = self._fuse(torch.FloatTensor(s),
+                                       self.meta, self.gnn, self.trans)
+                    a = actor.deterministic(fused).numpy()
+                s, r, done = self.env.step(a)
+                ep_r += r.mean()
+            total_r += ep_r
+        return total_r / n_eval
 
     # ── Main training loop ────────────────────────────────────────────
 
@@ -261,8 +279,9 @@ class Trainer:
 
                 ns, r, done = self.env.step(a)
                 self.planner.update(self.env)
-                done_arr    = np.full(NUM_DRONES, float(done))
-                self.buf.add(s, a, r / REWARD_SCALE, ns, done_arr)  # scale rewards
+                # Use per-drone genuine termination (dead drones), NOT time-limit truncation
+                term_arr    = self.env.terminated.astype(np.float32)
+                self.buf.add(s, a, r / REWARD_SCALE, ns, term_arr)  # scale rewards
                 self.total_steps += 1
 
                 if self.total_steps % UPDATE_EVERY == 0:
@@ -290,10 +309,10 @@ class Trainer:
                 for p in self.actor.parameters():
                     p.data += torch.randn_like(p.data) * 0.005
 
-            n_failed        = len(self.env.failed_ids)
+            ep_stats        = self.env.episode_metrics()
+            n_failed        = ep_stats["drones_failed"]
             n_targets_hit   = len(self.env.targets_reached)
-            targets_covered = set(ti for (_, ti) in self.env.targets_reached)
-            coordination    = len(targets_covered) / max(1, len(self.env.targets))
+            coordination    = ep_stats["coordination"]
             phase           = self.env._curriculum_phase()
             mission         = self.planner.mission_summary()
 
@@ -303,6 +322,10 @@ class Trainer:
                 a_loss=self.last_a_loss if self.last_c_loss else None, 
                 c_loss=self.last_c_loss if self.last_c_loss else None,
                 mission_phase=mission["final_phase"],
+                duplicate_visits=ep_stats["duplicate_visits"],
+                obstacle_encounters=ep_stats["obstacle_encounters"],
+                mean_energy=ep_stats["mean_energy"],
+                mission_success=ep_stats["mission_success"],
             )
 
             if self.last_c_loss is not None:
@@ -343,11 +366,10 @@ class Trainer:
             print(f"Restored best actor (peak: {self.best_ep_reward:.1f})")
         print(self.metrics.summary())
 
-        torch.save(self.actor.state_dict(),  "actor_trained.pth")
-        torch.save(self.critic.state_dict(), "critic_trained.pth")
-        torch.save(self.gnn.state_dict(),    "gnn_trained.pth")
-        torch.save(self.trans.state_dict(),  "trans_trained.pth")
-        torch.save(self.meta.state_dict(),   "meta_trained.pth")
-        print("Saved: actor / critic / gnn / trans / meta")
-        self.log_events.append("Checkpoints Saved")
+        ckpt_dir = save_checkpoints(
+            DEFAULT_CHECKPOINT_DIR,
+            self.actor, self.critic, self.gnn, self.trans, self.meta,
+        )
+        print(f"Saved checkpoints + metadata to '{ckpt_dir}/'")
+        self.log_events.append(f"Checkpoints Saved ({ckpt_dir}/)")
         self.is_training = False

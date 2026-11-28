@@ -280,6 +280,7 @@ class TaskCoordinationEngine:
             drone_id = assignments.get(task.task_id)
             if drone_id is not None:
                 task.assign_to(drone_id, step)
+                self._drone_task[drone_id] = task.task_id
                 # Update capacity workload so subsequent loop iterations see
                 # the new workload (important if the same allocator is called
                 # again within the same step in tests/future extensions)
@@ -292,10 +293,12 @@ class TaskCoordinationEngine:
 
     def _build_coordination_state(self, env) -> CoordinationState:
         """Construct the read-only CoordinationState snapshot for this step."""
-        # Build drone → task assignment map (for all drones)
-        drone_assignments: dict[int, Optional[int]] = {}
-        for drone in env.drones:
-            drone_assignments[drone.id] = self._drone_task.get(drone.id)
+        # Build drone -> task assignment map directly from live task state
+        drone_assignments: dict[int, Optional[int]] = {d.id: None for d in env.drones}
+        for task in self._tasks.values():
+            if task.is_active and task.assigned_drone_id is not None:
+                drone_assignments[task.assigned_drone_id] = task.task_id
+        self._drone_task = dict(drone_assignments)
 
         active_count = sum(1 for d in env.drones if d.alive)
 

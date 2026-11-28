@@ -55,7 +55,9 @@ class EvolutionEngine:
 
         improved = False
         if best_score > current_score:
-            self.actor = population[best_idx]
-            improved   = True
+            # Copy winning weights IN-PLACE so existing optimizer parameter
+            # references (e.g., Trainer.actor_opt) remain valid.
+            self.actor.load_state_dict(copy.deepcopy(population[best_idx].state_dict()))
+            improved = True
 
         return self.actor, max(best_score, current_score), improved

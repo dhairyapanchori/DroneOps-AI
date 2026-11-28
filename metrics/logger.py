@@ -7,21 +7,31 @@ class Metrics:
     """
 
     def __init__(self):
-        self.rewards         = []
-        self.targets_hit     = []
-        self.drones_failed   = []
-        self.coordination    = []   # avg unique target coverage per episode
-        self.actor_losses    = []
-        self.critic_losses   = []
-        self.evolution_gains = []   # score improvements from evolution passes
-        self.mission_phases  = []   # final MissionPhase name per episode
+        self.rewards             = []
+        self.targets_hit         = []
+        self.drones_failed       = []
+        self.coordination        = []   # avg unique target coverage per episode
+        self.duplicate_visits    = []
+        self.obstacle_encounters = []
+        self.mean_energies       = []
+        self.mission_successes   = []
+        self.actor_losses        = []
+        self.critic_losses       = []
+        self.evolution_gains     = []   # score improvements from evolution passes
+        self.mission_phases      = []   # final MissionPhase name per episode
 
     def log(self, reward, targets_hit=0, drones_failed=0,
-            coordination=0.0, a_loss=None, c_loss=None, mission_phase=None):
+            coordination=0.0, a_loss=None, c_loss=None, mission_phase=None,
+            duplicate_visits=0, obstacle_encounters=0, mean_energy=0.0,
+            mission_success=False):
         self.rewards.append(reward)
         self.targets_hit.append(targets_hit)
         self.drones_failed.append(drones_failed)
         self.coordination.append(coordination)
+        self.duplicate_visits.append(duplicate_visits)
+        self.obstacle_encounters.append(obstacle_encounters)
+        self.mean_energies.append(mean_energy)
+        self.mission_successes.append(1.0 if mission_success else 0.0)
         if a_loss is not None:
             self.actor_losses.append(a_loss)
         if c_loss is not None:

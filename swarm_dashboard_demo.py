@@ -34,6 +34,7 @@ from ml.marl.actor import Actor
 from ml.gnn.swarm_gnn import SwarmGNN
 from ml.transformer.mission_transformer import MissionTransformer
 from ml.meta.meta_adapter import MetaAdapter
+from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints
 from utils.config import (NUM_DRONES, STATE_DIM, FUSED_DIM,
                            ACTION_DIM, MAX_STEPS)
 
@@ -211,11 +212,7 @@ SCENES = [
 # ═══════════════════════════════════════════════════════════════════════════════
 class SwarmDashboardDemo:
 
-    def __init__(self,
-                 actor_path="actor_trained.pth",
-                 gnn_path="gnn_trained.pth",
-                 trans_path="trans_trained.pth",
-                 meta_path="meta_trained.pth"):
+    def __init__(self, checkpoint_dir=DEFAULT_CHECKPOINT_DIR, allow_untrained=False):
 
         self.env   = SwarmEnv()
         self.actor = Actor(FUSED_DIM, ACTION_DIM)
@@ -223,19 +220,18 @@ class SwarmDashboardDemo:
         self.trans = MissionTransformer(STATE_DIM)
         self.meta  = MetaAdapter(STATE_DIM)
 
-        loaded = []
-        for path, net, name in [
-            (actor_path, self.actor, "actor"),
-            (gnn_path,   self.gnn,   "gnn"),
-            (trans_path, self.trans,  "transformer"),
-            (meta_path,  self.meta,   "meta"),
-        ]:
-            if path and os.path.exists(path):
-                net.load_state_dict(torch.load(path, weights_only=True))
-                loaded.append(name)
-        print(f"[Demo] Loaded: {', '.join(loaded) if loaded else 'none'}")
-        for net in [self.actor, self.gnn, self.trans, self.meta]:
-            net.eval()
+        if not allow_untrained:
+            load_checkpoints(
+                checkpoint_dir,
+                actor=self.actor,
+                gnn=self.gnn,
+                trans=self.trans,
+                meta=self.meta,
+            )
+            print(f"[Demo] Loaded validated checkpoints from '{checkpoint_dir}/'")
+        else:
+            for net in [self.actor, self.gnn, self.trans, self.meta]:
+                net.eval()
 
         # State
         self.scene_idx       = 0
@@ -378,10 +374,10 @@ class SwarmDashboardDemo:
     # ── Fusion ────────────────────────────────────────────────────────────────
 
     def _fuse(self, s_t):
-        adapted = self.meta(s_t)
-        adj     = torch.ones(NUM_DRONES, NUM_DRONES)
-        gnn_ctx = self.gnn(adapted, adj)
-        mission = self.trans(adapted)
+        mask    = s_t[..., 5] > 0.5
+        adapted = self.meta(s_t, mask=mask)
+        gnn_ctx = self.gnn(adapted, mask=mask)
+        mission = self.trans(adapted, mask=mask)
         return torch.cat([adapted, gnn_ctx, mission], dim=-1)
 
     def _get_actions(self, s):
@@ -840,10 +836,5 @@ class SwarmDashboardDemo:
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    dashboard = SwarmDashboardDemo(
-        actor_path="actor_trained.pth",
-        gnn_path="gnn_trained.pth",
-        trans_path="trans_trained.pth",
-        meta_path="meta_trained.pth",
-    )
+    dashboard = SwarmDashboardDemo()
     dashboard.run(pause=0.04)

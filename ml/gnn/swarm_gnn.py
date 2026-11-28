@@ -15,9 +15,8 @@ class SwarmGNN(nn.Module):
     (B, N, state_dim) input so the trainer can process a full
     replay-buffer batch in one vectorised forward pass.
 
-    Note: in this project the network is frozen at initialisation and
-    used as a fixed random feature encoder — see training/trainer.py
-    for the rationale.
+    Respects alive-drone masks so dead drones do not dilute neighbour
+    aggregation, and is trained end-to-end via the Critic loss.
     """
 
     def __init__(self, state_dim):
@@ -31,15 +30,22 @@ class SwarmGNN(nn.Module):
             nn.Linear(64, 64),
         )
 
-    def forward(self, states, adj=None):
+    def forward(self, states, adj=None, mask=None):
         """
         states : (N, state_dim)  or  (B, N, state_dim)
-        adj    : ignored — always uses fully-connected mean aggregation
+        adj    : ignored — always uses fully-connected masked mean aggregation
+        mask   : optional bool/float tensor (N,) or (B, N), True/1 for alive drones.
         returns: same leading dims as states, last dim = 64
         """
-        h   = self.embed(states)                   # (..., N, 64)
-        m   = self.msg(h)                          # (..., N, 64)
-        # Mean aggregation over the N dimension (works for any batch shape)
-        agg = m.mean(dim=-2, keepdim=True).expand_as(m)  # (..., N, 64)
-        out = self.update(torch.cat([m, agg], dim=-1))    # (..., N, 64)
-        return out
+        h = self.embed(states)                   # (..., N, 64)
+        m = self.msg(h)                          # (..., N, 64)
+        if mask is None:
+            agg = m.mean(dim=-2, keepdim=True).expand_as(m)
+            return self.update(torch.cat([m, agg], dim=-1))
+
+        mask_f = mask.to(dtype=states.dtype).unsqueeze(-1)       # (..., N, 1)
+        m_masked = m * mask_f
+        denom = mask_f.sum(dim=-2, keepdim=True).clamp(min=1.0)
+        agg = (m_masked.sum(dim=-2, keepdim=True) / denom).expand_as(m)
+        out = self.update(torch.cat([m_masked, agg], dim=-1))
+        return out * mask_f

@@ -44,6 +44,7 @@ from ml.transformer.mission_transformer import MissionTransformer
 from ml.meta.meta_adapter import MetaAdapter
 from ml.planner.mission_planner import MissionPlanner
 from ml.planner.task import DroneStatus
+from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints
 from utils.config import NUM_DRONES, MAX_STEPS, FUSED_DIM, ACTION_DIM, STATE_DIM
 
 
@@ -103,34 +104,29 @@ class SwarmDashboard:
 
     def __init__(
         self,
-        actor_path : str = "actor_trained.pth",
-        gnn_path   : str = "gnn_trained.pth",
-        trans_path : str = "trans_trained.pth",
-        meta_path  : str = "meta_trained.pth",
+        checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
+        allow_untrained: bool = False,
     ):
         # 1. Models & Env
         self.env     = SwarmEnv()
         self.planner = MissionPlanner()
 
-        def load_ckpt(path):
-            p = os.path.join(os.path.dirname(__file__), "..", "checkpoints", path)
-            return torch.load(p, map_location="cpu", weights_only=True) if os.path.exists(p) else None
-
         self.actor = Actor(FUSED_DIM, ACTION_DIM)
-        if ckpt := load_ckpt(actor_path): self.actor.load_state_dict(ckpt)
-        self.actor.eval()
-
-        self.gnn = SwarmGNN(STATE_DIM)
-        if ckpt := load_ckpt(gnn_path): self.gnn.load_state_dict(ckpt)
-        self.gnn.eval()
-
+        self.gnn   = SwarmGNN(STATE_DIM)
         self.trans = MissionTransformer(STATE_DIM)
-        if ckpt := load_ckpt(trans_path): self.trans.load_state_dict(ckpt)
-        self.trans.eval()
+        self.meta  = MetaAdapter(STATE_DIM)
 
-        self.meta = MetaAdapter(STATE_DIM)
-        if ckpt := load_ckpt(meta_path): self.meta.load_state_dict(ckpt)
-        self.meta.eval()
+        if not allow_untrained:
+            load_checkpoints(
+                checkpoint_dir,
+                actor=self.actor,
+                gnn=self.gnn,
+                trans=self.trans,
+                meta=self.meta,
+            )
+        else:
+            for net in (self.actor, self.gnn, self.trans, self.meta):
+                net.eval()
 
         # Data tracking
         self.reward_history  : list[float] = []
@@ -318,10 +314,10 @@ class SwarmDashboard:
     # === Fusion pipeline (unchanged from original) ===
 
     def _fuse(self, s_t):
-        adapted = self.meta(s_t)
-        adj     = torch.ones(NUM_DRONES, NUM_DRONES)
-        gnn_ctx = self.gnn(adapted, adj)
-        mission = self.trans(adapted)
+        mask    = s_t[..., 5] > 0.5
+        adapted = self.meta(s_t, mask=mask)
+        gnn_ctx = self.gnn(adapted, mask=mask)
+        mission = self.trans(adapted, mask=mask)
         return torch.cat([adapted, gnn_ctx, mission], dim=-1)
 
     def _get_actions(self, s):

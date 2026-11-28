@@ -51,13 +51,18 @@ class SwarmEnv:
     """
 
     def __init__(self):
-        self.drones          = [Drone(i) for i in range(NUM_DRONES)]
-        self.t               = 0
-        self.curriculum_ep   = 0   # set externally by trainer
-        self.obstacles       = []
-        self.targets         = np.zeros((3, 2))
-        self.targets_reached = set()
-        self.failed_ids      = set()
+        self.drones                 = [Drone(i) for i in range(NUM_DRONES)]
+        self.t                      = 0
+        self.curriculum_ep          = 0   # set externally by trainer
+        self.obstacles              = np.zeros((0, 2))
+        self.targets                = np.zeros((3, 2))
+        self.targets_reached        = set()
+        self.global_targets_reached = set()
+        self.duplicate_visits       = 0
+        self.obstacle_encounters    = 0
+        self.failed_ids             = set()
+        self.terminated             = np.zeros(NUM_DRONES, dtype=bool)
+        self.truncated              = False
 
     # ── Curriculum helpers ────────────────────────────────────────────
 
@@ -119,12 +124,17 @@ class SwarmEnv:
     def reset(self):
         for d in self.drones:
             d.reset()
-        self.t               = 0
-        self.obstacles       = self._place_obstacles()
-        r                    = self._target_range()
-        self.targets         = np.random.uniform(-r, r, (self._n_targets(), 2))
-        self.targets_reached = set()
-        self.failed_ids      = set()
+        self.t                      = 0
+        self.obstacles              = self._place_obstacles()
+        r                           = self._target_range()
+        self.targets                = np.random.uniform(-r, r, (self._n_targets(), 2))
+        self.targets_reached        = set()
+        self.global_targets_reached = set()
+        self.duplicate_visits       = 0
+        self.obstacle_encounters    = 0
+        self.failed_ids             = set()
+        self.terminated             = np.zeros(NUM_DRONES, dtype=bool)
+        self.truncated              = False
 
         fp = self._failure_prob()
         mf = self._max_failures()
@@ -134,8 +144,13 @@ class SwarmEnv:
                 for fid in np.random.choice(NUM_DRONES, n_fail, replace=False):
                     self.drones[int(fid)].alive = False
                     self.failed_ids.add(int(fid))
+                    self.terminated[int(fid)] = True
 
         return self.states()
+
+    def alive_mask(self):
+        """Boolean mask of shape (NUM_DRONES,) indicating alive drones."""
+        return np.array([d.alive for d in self.drones], dtype=bool)
 
     def active_drones(self):
         """All drones that are still alive."""
@@ -153,7 +168,8 @@ class SwarmEnv:
         ])
 
     def _reward(self, drone):
-        """Per-drone reward: target shaping + coordination + obstacles + energy.
+        """Per-drone reward: uncovered-target shaping + global first-touch +
+        coordination + obstacle penalty + energy efficiency.
 
         Clipped to [-3, 8] so downstream Q-values stay in a stable range.
         """
@@ -161,28 +177,37 @@ class SwarmEnv:
             return 0.0
         r = 0.0
 
-        # 1. Inverse-distance proximity + first-touch bonus
+        # 1. Proximity shaping (uncovered targets) + global first-touch bonus
         for ti, target in enumerate(self.targets):
-            dist = np.linalg.norm(drone.pos - target)
-            r   += 1.0 / (1.0 + dist)
+            dist = float(np.linalg.norm(drone.pos - target))
+            if ti not in self.global_targets_reached:
+                r += 1.0 / (1.0 + dist)
             if dist < TARGET_RADIUS:
                 key = (drone.id, ti)
-                if key not in self.targets_reached:
+                if ti not in self.global_targets_reached:
                     r += TARGET_REWARD
+                    self.global_targets_reached.add(ti)
+                    self.targets_reached.add(key)
+                elif key not in self.targets_reached:
+                    self.duplicate_visits += 1
                     self.targets_reached.add(key)
 
-        # 2. Coordination bonus
-        for target in self.targets:
-            my_dist = np.linalg.norm(drone.pos - target)
-            others  = [np.linalg.norm(d.pos - target)
-                       for d in self.active_drones() if d.id != drone.id]
+        # 2. Coordination bonus (spread across uncovered targets)
+        alive = self.active_drones()
+        for ti, target in enumerate(self.targets):
+            if ti in self.global_targets_reached:
+                continue
+            my_dist = float(np.linalg.norm(drone.pos - target))
+            others  = [float(np.linalg.norm(d.pos - target))
+                       for d in alive if d.id != drone.id]
             if not others or my_dist < min(others):
                 r += COORD_BONUS
 
         # 3. Obstacle avoidance
         for obs in self.obstacles:
-            dist = np.linalg.norm(drone.pos - obs)
+            dist = float(np.linalg.norm(drone.pos - obs))
             if dist < OBSTACLE_RADIUS:
+                self.obstacle_encounters += 1
                 r -= OBSTACLE_PENALTY * (1.0 - dist / OBSTACLE_RADIUS)
 
         # 4. Energy
@@ -193,15 +218,33 @@ class SwarmEnv:
     def step(self, actions):
         """Advance one timestep. Returns (states, rewards, done).
 
-        done is a pure time-limit flag (t >= MAX_STEPS) — episodes never
-        terminate early.
+        Sets `self.terminated` (per-drone boolean mask for dead drones) and
+        `self.truncated` (True when time limit `t >= MAX_STEPS` is reached).
         """
         for d, a in zip(self.drones, actions):
             d.step(a)
             if not d.alive and d.id not in self.failed_ids:
                 self.failed_ids.add(d.id)
 
-        rewards = np.array([self._reward(d) for d in self.drones])
+        rewards = np.array([self._reward(d) for d in self.drones], dtype=np.float32)
         self.t += 1
-        done    = self.t >= MAX_STEPS
+        self.terminated = np.array([not d.alive for d in self.drones], dtype=bool)
+        self.truncated  = self.t >= MAX_STEPS
+        all_dead        = bool(np.all(self.terminated))
+        done            = bool(all_dead or self.truncated)
         return self.states(), rewards, done
+
+    def episode_metrics(self):
+        """Return structured per-episode metrics for logging and dashboards."""
+        n_targets = max(1, len(self.targets))
+        unique_cov = len(self.global_targets_reached) / n_targets
+        return {
+            "unique_target_coverage": unique_cov,
+            "target_completion_rate": unique_cov,
+            "duplicate_visits": self.duplicate_visits,
+            "obstacle_encounters": self.obstacle_encounters,
+            "mean_energy": float(np.mean([d.energy for d in self.drones])),
+            "drones_failed": len(self.failed_ids),
+            "mission_success": len(self.global_targets_reached) == len(self.targets) and len(self.targets) > 0,
+            "coordination": unique_cov,
+        }

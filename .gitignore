@@ -28,6 +28,7 @@ Desktop.ini
 # any new experiment outputs are ignored by default.
 runs/
 logs/
+checkpoints/
 *.ckpt
 
 # ── Jupyter ───────────────────────────────────────────────────────────

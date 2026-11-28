@@ -8,9 +8,9 @@ STATE_DIM (MetaAdapter, passthrough shape) + 64 (GNN) + 64 (Transformer).
 
 # ── Core dimensions ───────────────────────────────────────────────────
 NUM_DRONES = 6
-STATE_DIM  = 16
-ACTION_DIM = 4
-FUSED_DIM  = 144   # 16 + 64 + 64
+STATE_DIM  = 19
+ACTION_DIM = 2
+FUSED_DIM  = 147   # 19 + 64 + 64
 
 # ── SAC hyperparameters ───────────────────────────────────────────────
 LR_ACTOR  = 3e-4
@@ -59,4 +59,4 @@ TASK_LOW_BATTERY   = 0.20  # energy below this → DroneStatus.LOW_BATTERY
 # ── Demo & Testing ────────────────────────────────────────────────────
 # If True, accelerates curriculum progression for fast interview demonstrations
 # without altering the actual SAC or environment mechanics.
-DEMO_FAST_CURRICULUM = True
+DEMO_FAST_CURRICULUM = False

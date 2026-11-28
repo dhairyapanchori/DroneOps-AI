@@ -13,10 +13,8 @@ class MetaAdapter(nn.Module):
     them up — a bounded, stability-friendly transform.
 
     Supports both (N, state_dim) and (B, N, state_dim) input.
-    Context is computed as the mean across the N (drone) dimension.
-
-    Frozen at initialisation in this project (fixed feature encoder) —
-    see training/trainer.py for the rationale.
+    Context is computed as the masked mean across alive drones.
+    Trained end-to-end via the Critic loss (see training/trainer.py).
     """
 
     def __init__(self, state_dim, hidden=64):
@@ -30,14 +28,23 @@ class MetaAdapter(nn.Module):
         self.scale_head = nn.Linear(hidden, state_dim)
         self.shift_head = nn.Linear(hidden, state_dim)
 
-    def forward(self, states):
+    def forward(self, states, mask=None):
         """
         states : (N, state_dim)  or  (B, N, state_dim)
-        returns: same shape as states
+        mask   : optional bool/float tensor (N,) or (B, N), True/1 for alive drones.
+        returns: same shape as states (dead drones zeroed when mask is provided)
         """
-        # Mean over drone dimension (second-to-last)
-        context = states.mean(dim=-2, keepdim=True)          # (..., 1, state_dim)
-        ctx     = self.context_encoder(context)               # (..., 1, hidden)
-        scale   = torch.sigmoid(self.scale_head(ctx)) + 0.5  # (..., 1, state_dim)
-        shift   = self.shift_head(ctx)                        # (..., 1, state_dim)
-        return states * scale + shift                         # (..., N, state_dim)
+        if mask is None:
+            context = states.mean(dim=-2, keepdim=True)
+            ctx     = self.context_encoder(context)
+            scale   = torch.sigmoid(self.scale_head(ctx)) + 0.5
+            shift   = self.shift_head(ctx)
+            return states * scale + shift
+
+        mask_f  = mask.to(dtype=states.dtype).unsqueeze(-1)     # (..., N, 1)
+        denom   = mask_f.sum(dim=-2, keepdim=True).clamp(min=1.0)
+        context = (states * mask_f).sum(dim=-2, keepdim=True) / denom
+        ctx     = self.context_encoder(context)
+        scale   = torch.sigmoid(self.scale_head(ctx)) + 0.5
+        shift   = self.shift_head(ctx)
+        return (states * scale + shift) * mask_f
