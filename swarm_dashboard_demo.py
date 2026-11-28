@@ -28,15 +28,10 @@ from matplotlib.patches import Circle
 from matplotlib.widgets import Button
 import torch
 
-from env.swarm_env import (SwarmEnv, OBSTACLE_RADIUS, TARGET_RADIUS,
-                           OBSTACLE_PENALTY)
+from env.swarm_env import (SwarmEnv, TARGET_RADIUS, OBSTACLE_PENALTY)
 from ml.marl.actor import Actor
-from ml.gnn.swarm_gnn import SwarmGNN
-from ml.transformer.mission_transformer import MissionTransformer
-from ml.meta.meta_adapter import MetaAdapter
 from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints
-from utils.config import (NUM_DRONES, STATE_DIM, FUSED_DIM,
-                           ACTION_DIM, MAX_STEPS)
+from utils.config import (NUM_DRONES, STATE_DIM, ACTION_DIM, MAX_STEPS, OBSTACLE_RADIUS)
 
 # ── Scene definitions ─────────────────────────────────────────────────────────
 
@@ -215,23 +210,16 @@ class SwarmDashboardDemo:
     def __init__(self, checkpoint_dir=DEFAULT_CHECKPOINT_DIR, allow_untrained=False):
 
         self.env   = SwarmEnv()
-        self.actor = Actor(FUSED_DIM, ACTION_DIM)
-        self.gnn   = SwarmGNN(STATE_DIM)
-        self.trans = MissionTransformer(STATE_DIM)
-        self.meta  = MetaAdapter(STATE_DIM)
+        self.actor = Actor(STATE_DIM, ACTION_DIM)
 
         if not allow_untrained:
             load_checkpoints(
                 checkpoint_dir,
                 actor=self.actor,
-                gnn=self.gnn,
-                trans=self.trans,
-                meta=self.meta,
             )
-            print(f"[Demo] Loaded validated checkpoints from '{checkpoint_dir}/'")
+            print(f"[Demo] Loaded validated checkpoint from '{checkpoint_dir}/'")
         else:
-            for net in [self.actor, self.gnn, self.trans, self.meta]:
-                net.eval()
+            self.actor.eval()
 
         # State
         self.scene_idx       = 0
@@ -373,25 +361,15 @@ class SwarmDashboardDemo:
 
     # ── Fusion ────────────────────────────────────────────────────────────────
 
-    def _fuse(self, s_t):
-        mask    = s_t[..., 5] > 0.5
-        adapted = self.meta(s_t, mask=mask)
-        gnn_ctx = self.gnn(adapted, mask=mask)
-        mission = self.trans(adapted, mask=mask)
-        return torch.cat([adapted, gnn_ctx, mission], dim=-1)
-
     def _get_actions(self, s):
         with torch.no_grad():
-            s_t   = torch.FloatTensor(s)
-            fused = self._fuse(s_t)
+            s_t = torch.FloatTensor(s)
             if hasattr(self.actor, "deterministic"):
-                actions = self.actor.deterministic(fused)
-                # Fallback to stochastic sampling if the policy mean has collapsed
-                # to near-zero (untrained or poorly-converged checkpoint).
+                actions = self.actor.deterministic(s_t)
                 if actions.abs().mean() < 0.05:
-                    actions = self.actor.sample(fused)[0]
+                    actions = self.actor.sample(s_t)[0]
                 return actions.numpy()
-            return self.actor(fused).numpy()
+            return self.actor(s_t).numpy()
         with torch.no_grad():
             s_t   = torch.FloatTensor(s)
             fused = self._fuse(s_t)

@@ -34,7 +34,6 @@ sent home it is not re-tasked, matching real airborne-operations doctrine.
 import numpy as np
 
 from core.drone import WORLD_BOUND
-from ml.planner.allocation import NearestObjectiveAllocator
 from ml.planner.coordination_engine import TaskCoordinationEngine
 from ml.planner.mission_state import (DroneDirective, MissionObjective,
                                       MissionPhase, MissionState,
@@ -66,8 +65,7 @@ class MissionPlanner:
                      experiments or future algorithm comparisons.
     """
 
-    def __init__(self, allocator=None, zone_grid=None, task_engine=None):
-        self.allocator   = allocator or NearestObjectiveAllocator()
+    def __init__(self, zone_grid=None, task_engine=None):
         self.zones       = zone_grid or ZoneGrid(WORLD_BOUND, PLANNER_ZONE_GRID)
         self.state       = MissionState()
         self._engine     = task_engine or TaskCoordinationEngine()

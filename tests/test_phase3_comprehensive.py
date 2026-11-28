@@ -38,10 +38,10 @@ def test_replay_buffer_add_capacity_and_sample():
 
 
 def test_actor_and_critic_outputs():
-    actor = SACActorNet(cfg.FUSED_DIM, cfg.ACTION_DIM)
-    critic = SACCriticNet(cfg.FUSED_DIM, cfg.ACTION_DIM)
+    actor = SACActorNet(cfg.STATE_DIM, cfg.ACTION_DIM)
+    critic = SACCriticNet(cfg.STATE_DIM, cfg.ACTION_DIM)
 
-    x = torch.randn(cfg.NUM_DRONES, cfg.FUSED_DIM)
+    x = torch.randn(cfg.NUM_DRONES, cfg.STATE_DIM)
     action, logp = actor.sample(x)
     det = actor.deterministic(x)
     assert action.shape == (cfg.NUM_DRONES, cfg.ACTION_DIM)

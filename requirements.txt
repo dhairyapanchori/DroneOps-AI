@@ -1,9 +1,11 @@
-# DroneOps AI — runtime dependencies
-# Python >= 3.10 recommended (developed on 3.13)
+# DroneOps AI — pinned reproducible dependencies
+# Python >= 3.10 (tested on 3.11 and 3.13)
 
-torch>=2.0
-numpy>=1.24
-matplotlib>=3.7
-tqdm>=4.65
-PySide6>=6.5
-pyqtgraph>=0.13
+torch>=2.0,<3.0
+numpy>=1.24,<3.0
+matplotlib>=3.7,<4.0
+tqdm>=4.65,<5.0
+PySide6>=6.5,<7.0
+pyqtgraph>=0.13,<1.0
+pytest>=8.0,<10.0
+ruff>=0.4,<1.0

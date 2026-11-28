@@ -16,7 +16,6 @@ def main():
     parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility")
     parser.add_argument("--checkpoint-dir", type=str, default=DEFAULT_CHECKPOINT_DIR, help="Checkpoint output directory")
     parser.add_argument("--resume", type=str, default=None, help="Resume training from a `latest` checkpoint directory")
-    parser.add_argument("--ablate-no-rep", action="store_true", help="Ablation: disable MetaAdapter/GNN/Transformer")
     parser.add_argument("--no-dashboard", action="store_true", help="Run headless training without Qt dashboard")
     args = parser.parse_args()
 
@@ -24,7 +23,6 @@ def main():
         seed=args.seed,
         max_episodes=args.episodes,
         checkpoint_dir=args.checkpoint_dir,
-        use_representation=not args.ablate_no_rep,
     )
     if args.resume:
         resumed_ep = trainer.resume_from(args.resume)

@@ -5,12 +5,9 @@ import numpy as np
 import torch
 
 from core.drone import DIST_SCALE
-from ml.gnn.swarm_gnn import SwarmGNN
 from ml.marl.actor import SACActorNet
-from ml.meta.meta_adapter import MetaAdapter
-from ml.transformer.mission_transformer import MissionTransformer
 from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints
-from utils.config import ACTION_DIM, FUSED_DIM, STATE_DIM
+from utils.config import ACTION_DIM, STATE_DIM
 
 
 class ObsIdx:
@@ -126,53 +123,23 @@ class SACPolicy:
         checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
         allow_legacy_physics: bool = False,
     ):
-        import json
-        import os
-        meta_path = os.path.join(checkpoint_dir, "metadata.json")
-        use_rep = True
-        if os.path.exists(meta_path):
-            with open(meta_path, "r", encoding="utf-8") as f:
-                use_rep = bool(json.load(f).get("use_representation", True))
-
-        self.use_representation = use_rep
-        in_dim = FUSED_DIM if use_rep else STATE_DIM
-        self.actor = SACActorNet(in_dim, ACTION_DIM)
-        self.gnn   = SwarmGNN(STATE_DIM) if use_rep else None
-        self.trans = MissionTransformer(STATE_DIM) if use_rep else None
-        self.meta  = MetaAdapter(STATE_DIM) if use_rep else None
-
+        self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
         info = load_checkpoints(
             checkpoint_dir,
             actor=self.actor,
-            gnn=self.gnn,
-            trans=self.trans,
-            meta=self.meta,
             allow_legacy_physics=allow_legacy_physics,
         )
         self.metadata = info["metadata"]
         self.is_legacy_physics = info["is_legacy_physics"]
-
-        for net in (self.actor, self.gnn, self.trans, self.meta):
-            if net is not None:
-                net.eval()
+        self.actor.eval()
 
     def reset(self, seed: int | None = None):
         pass
 
-    def _fuse(self, s_t: torch.Tensor) -> torch.Tensor:
-        if not self.use_representation:
-            return s_t
-        mask = s_t[..., ObsIdx.ALIVE] > 0.5
-        adapted = self.meta(s_t, mask=mask)
-        gnn_ctx = self.gnn(adapted, mask=mask)
-        mission = self.trans(adapted, mask=mask)
-        return torch.cat([adapted, gnn_ctx, mission], dim=-1)
-
     def act(self, states: np.ndarray) -> np.ndarray:
         with torch.inference_mode():
             s_t = torch.from_numpy(np.asarray(states, dtype=np.float32))
-            fused = self._fuse(s_t)
-            actions = self.actor.deterministic(fused).cpu().numpy().astype(np.float32)
+            actions = self.actor.deterministic(s_t).cpu().numpy().astype(np.float32)
         alive = states[:, ObsIdx.ALIVE] > 0.5
         actions[~alive] = 0.0
         return np.clip(actions, -1.0, 1.0)

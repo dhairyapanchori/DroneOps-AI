@@ -39,8 +39,7 @@ from utils.config import *
 TARGET_RADIUS = 1.5
 OBSTACLE_PENALTY = 0.4
 TARGET_REWARD = 2.0
-ENERGY_WEIGHT = 0.01
-COORD_BONUS   = 0.15
+ENERGY_PENALTY_WEIGHT = 0.05
 HOME_POS      = np.array([0.0, 0.0], dtype=np.float32)
 
 
@@ -246,9 +245,9 @@ class SwarmEnv:
                     self.duplicate_visits += 1
                     self.targets_reached.add(key)
 
-    def _reward(self, drone):
-        """Per-drone reward: uncovered-target shaping + fair global first-touch +
-        coordination + return-home progress + obstacle proximity/collision + energy.
+    def _reward(self, drone, step_energy_used: float = 0.0):
+        """Per-drone reward: objective completion + goal progress + return-home
+        progress + obstacle/collision penalties + energy usage penalty.
 
         Clipped to [-3, 8] so downstream Q-values stay in a stable range.
         """
@@ -256,43 +255,31 @@ class SwarmEnv:
             return 0.0
         r = float(self._step_target_bonuses[drone.id])
 
-        # 1. Proximity shaping (uncovered targets)
-        for ti, target in enumerate(self.targets):
-            if ti not in self.global_targets_reached:
-                dist = float(np.linalg.norm(drone.pos - target))
-                r += 1.0 / (1.0 + dist)
-
-        # 2. Coordination bonus (spread across uncovered targets)
-        alive = self.active_drones()
-        for ti, target in enumerate(self.targets):
-            if ti in self.global_targets_reached:
-                continue
-            my_dist = float(np.linalg.norm(drone.pos - target))
-            others  = [float(np.linalg.norm(d.pos - target))
-                       for d in alive if d.id != drone.id]
-            if not others or my_dist < min(others):
-                r += COORD_BONUS
-
-        # 3. Return-home progress shaping during RETURN phase
+        # 1. Goal progress shaping (assigned target in SEARCH/RESCUE, home in RETURN)
         if self.planner.state.phase is MissionPhase.RETURN:
             dist_home = float(np.linalg.norm(drone.pos - HOME_POS))
-            r += 0.5 / (1.0 + dist_home)
+            r += 0.3 / (1.0 + dist_home)
             if dist_home < HOME_RADIUS and drone.id not in self.returned_ids:
                 self.returned_ids.add(drone.id)
                 r += 1.0
+        else:
+            goal_pos = self._assigned_target_pos(drone.id)
+            if goal_pos is not None:
+                dist_goal = float(np.linalg.norm(drone.pos - goal_pos))
+                r += 0.3 / (1.0 + dist_goal)
 
-        # 4. Soft obstacle proximity penalty (near-obstacle steps != physical collision)
+        # 2. Soft obstacle proximity penalty (near-obstacle steps != physical collision)
         for obs in self.obstacles:
             dist = float(np.linalg.norm(drone.pos - obs))
             if dist < OBSTACLE_RADIUS:
                 self.near_obstacle_steps += 1
                 r -= OBSTACLE_PENALTY * (1.0 - dist / OBSTACLE_RADIUS)
 
-        # 5. Discrete collision penalty for new physical contacts this step
+        # 3. Discrete collision penalty for new physical contacts this step
         r -= float(self._step_collision_penalties[drone.id])
 
-        # 6. Energy
-        r += drone.energy * ENERGY_WEIGHT
+        # 4. Energy consumption penalty (discourages unnecessary thrashing)
+        r -= ENERGY_PENALTY_WEIGHT * step_energy_used
 
         return float(np.clip(r, -3.0, 8.0))
 
@@ -382,6 +369,7 @@ class SwarmEnv:
         dt_frac = 1.0 / PHYSICS_SUBSTEPS
         step_obs_contacts = set()
         step_drone_contacts = set()
+        prev_energies = [d.energy for d in self.drones]
 
         for _ in range(PHYSICS_SUBSTEPS):
             for d, a in zip(self.drones, actions):
@@ -393,7 +381,10 @@ class SwarmEnv:
         self._finalize_step_contacts(step_obs_contacts, step_drone_contacts)
         self._process_target_completions()
 
-        rewards = np.array([self._reward(d) for d in self.drones], dtype=np.float32)
+        rewards = np.array(
+            [self._reward(d, max(0.0, pe - d.energy)) for d, pe in zip(self.drones, prev_energies)],
+            dtype=np.float32,
+        )
         self.t += 1
         self.terminated = np.array([not d.alive for d in self.drones], dtype=bool)
         self.truncated  = self.t >= MAX_STEPS

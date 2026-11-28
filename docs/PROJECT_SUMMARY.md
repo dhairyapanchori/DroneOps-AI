@@ -1,33 +1,33 @@
 # DroneOps AI — Project Summary
 
-## Overview
-**DroneOps AI** is a pure-Python/PyTorch multi-agent reinforcement learning (MARL) simulation and evaluation platform in which six autonomous 2D drones share a goal-conditioned Soft Actor-Critic (SAC) policy to cover mission targets, avoid obstacle and inter-drone collisions, conserve battery energy, and return to base under random teammate failures.
+## Project Description
+**DroneOps AI** is a reproducible 2D multi-agent reinforcement learning (MARL) simulation and benchmarking platform in which six drones coordinate via a goal-conditioned Soft Actor-Critic (SAC) MLP policy to reach mission targets, avoid solid obstacles and inter-drone collisions, conserve battery energy, and return to base under random teammate failures.
 
-## Final Architecture
-- **Environment (`env/swarm_env.py`, `core/drone.py`)**: Substepped (`PHYSICS_SUBSTEPS = 14`) 2D circular kinematics (`DRONE_RADIUS = 0.35`, `OBSTACLE_BODY_RADIUS = 1.0`, `WORLD_BOUND = 12.0`), binomial failure injection, fair closest-drone target attribution, and `RETURN` home-waypoint conditioning.
-- **Planner (`ml/planner/`)**: `MissionPlanner` + `TaskCoordinationEngine` (`SEARCH → RESCUE → RETURN`), preventing task reallocation during `RETURN`/`IDLE` and feeding `goal_dist`, `goal_dir`, and `goal_valid` into the 20-dim observation.
-- **Learning Stack (`training/trainer.py`, `ml/`)**: Shared `SACActorNet` (2D tanh-Gaussian) and `SACCriticNet` (twin Q-networks) with critic-driven masked `MetaAdapter`, `SwarmGNN`, and `MissionTransformer` (`FUSED_DIM = 148`), Polyak target encoders, `(1+8)` elitist `EvolutionEngine` on fixed `EVO_SEEDS`, and resumable `latest/` + validation-selected (`VAL_SEEDS`) checkpointing.
-- **Evaluation & CI (`evaluate.py`, `evaluation/`, `.github/workflows/ci.yml`)**: Fair 30-seed held-out benchmarking (`Random` vs `Heuristic` vs `SAC`) with Wilson 95% intervals for binary rates, CSV/JSON/Markdown/PNG reporting, `pytest` suite, and GitHub Actions CI.
+## Core Architecture
+- **Goal-Conditioned Control**: `MissionPlanner` + `TaskCoordinationEngine` (`SEARCH → RESCUE → RETURN`) assigns one drone per unfinished target (or `HOME = [0, 0]` in `RETURN`) and embeds `goal_dist`, `goal_dir`, and `goal_valid` into each drone's 20-dim observation.
+- **Shared-Policy SAC**: One `SACActorNet` (`20 → 256 → 256 → 128 → 2`) and twin `SACCriticNet`s (`22 → 256 → 256 → 1`) with automatic entropy tuning (`alpha`) and Polyak target updates.
+- **Substepped Collision Physics (`collision_v2_substeps`)**: `PHYSICS_SUBSTEPS = 14` prevents high-speed tunnelling, resolves obstacle/drone overlaps and velocity impulses symmetrically, and deduplicates sustained contacts.
 
-## Technologies Used
-Python 3.13, PyTorch, NumPy, Matplotlib, PySide6, PyQtGraph, pytest, GitHub Actions.
+## Actual Training Configuration
+- `500` episodes, `seed = 42`, normal 4-phase curriculum (`0 / 75 / 150 / 225`), CPU (`torch 2.15.0+cpu`), validation selection on `VAL_SEEDS = [500..504]`, resumable `latest/` checkpoints every 25 episodes.
 
-## Key Engineering Challenges & Decisions
-1. **High-Speed Collision Tunnelling**: Replaced single-step overlap checks with 14 physics substeps per environment step so maximum relative displacement per substep (`~0.606`) stays strictly below `2 * DRONE_RADIUS = 0.70`.
-2. **Encoder–Actor Consistency**: Replaced single-episode actor-only best-weight saving with validation-selected joint snapshots (`actor + critic + meta + gnn + trans`) and full resumable training checkpoints (`latest/` with optimizers, RNG states, and replay buffer).
-3. **Fair Target Attribution & Statistical Rigour**: Resolved simultaneous target-reach bias via closest-drone tie-breaking and implemented asymmetric Wilson 95% confidence intervals for binary success/collision-free rates.
+## Actual 30-Seed Held-Out Results (`seeds 2000..2029`, Phase 3)
+- **Random**: `80.0%` success `[62.7%, 90.5%]`, `92.2%` coverage, `12.27` obstacle collisions, `5.10` drone collisions, `0.0%` collision-free, `1.7%` return rate, `0.888` energy.
+- **Heuristic (Goal-Conditioned)**: `100.0%` success `[88.6%, 100.0%]`, `100.0%` coverage, `11.37` obstacle collisions, `18.83` drone collisions, `0.0%` collision-free, `20.0%` return rate, `0.879` energy.
+- **SAC (500 eps, seed 42)**: `66.7%` success `[48.8%, 80.8%]`, `86.7%` coverage, **`0.90` obstacle collisions**, `6.43` drone collisions, **`26.7%` collision-free**, **`38.7%` return rate**, **`0.984` energy**, **`+6.47` reward**.
 
-## Measured Results (30 Held-Out Seeds `1000..1029`, Phase 3, `collision_v2_substeps`)
-- **Random**: `80.0% [62.7%, 90.5%]` success, `91.1%` coverage, `12.60` obstacle collisions, `4.70` drone collisions.
-- **Heuristic (Goal-Conditioned)**: `93.3% [78.7%, 98.2%]` success, `97.8%` coverage, `10.40` obstacle collisions, `17.60` drone collisions.
-- **SAC Full Rep (25-ep checkpoint, `seed 42`)**: `40.0% [24.6%, 57.7%]` success, `66.7%` coverage, `3.67` obstacle collisions, `1.33` drone collisions, `6.7%` collision-free.
-- **SAC Ablation No-Rep (25-ep checkpoint, `seed 42`)**: `43.3% [27.4%, 60.8%]` success, `74.4%` coverage, `5.37` obstacle collisions, `1.93` drone collisions, `0.0%` collision-free.
+## Engineering Challenges Solved
+1. **Architecture Simplification**: Removed GNN/Transformer/MetaAdapter/Evolution layers from the default pipeline, cutting CPU training time ~3× while keeping full testability and interview explainability.
+2. **High-Speed Collision Tunnelling**: Added 14-substep movement resolution (`max rel disp ~0.606 < 2 * DRONE_RADIUS = 0.70`) and contact deduplication.
+3. **Checkpoint & Reward Correctness**: Replaced single-episode actor-only restores with validation-selected joint snapshots, resumable replay-buffer state, fair closest-drone target attribution, and asymmetric Wilson 95% intervals.
 
-## Tests & CI Status
-- **Automated Tests**: 35 unit, physics, planner, checkpoint, and integration tests (`pytest`) + bytecode compilation (`compileall`) + GitHub Actions CI (`.github/workflows/ci.yml`).
-- **Limitations**: Full 500-episode CPU training takes ~2 hours per seed and was checkpointed at episode 25 (`checkpoints/seed42/latest`) for resumable completion; collision physics is reactive rather than predictive.
+## Test Coverage & CI Status
+- **34 / 34** `pytest` tests passing in `.venv`, `ruff` lint passing, `compileall` passing, and GitHub Actions CI configured in `.github/workflows/ci.yml`.
 
-## Resume Bullet Options
-- Engineered a 6-agent goal-conditioned Soft Actor-Critic (SAC) swarm simulation in PyTorch with masked FiLM, GNN, and Transformer representations, reducing actor–encoder desync via joint validation-selected checkpointing and resumable replay-buffer state.
-- Implemented substepped 2D rigid-kinematics collision physics (`PHYSICS_SUBSTEPS = 14`), contact-deduplicated penalties, and phase-guarded `MissionPlanner` task reallocation (`SEARCH → RESCUE → RETURN`).
-- Built a reproducible 30-seed benchmarking pipeline (`evaluate.py`) with Wilson 95% confidence intervals, controlled representation ablation, 35 automated `pytest` tests, and GitHub Actions CI.
+## Known Limitations
+- 2D kinematics without wind/drag, fixed 6-drone swarm size, reactive collision resolution, and single-seed 500-episode SAC run.
+
+## Resume Bullet Variations
+- **ML/RL Focus**: Engineered a 6-agent goal-conditioned Soft Actor-Critic (SAC) swarm simulation in PyTorch with 4-phase curriculum learning and resumable replay-buffer checkpointing, reducing obstacle collisions by >12× (`0.90` vs `11.37`/ep) and improving return-home rate (`38.7%` vs `20.0%`) over a rule-based heuristic across 30 held-out scenarios.
+- **Systems & Physics Focus**: Built a substepped 2D multi-drone physics engine (`PHYSICS_SUBSTEPS = 14`) preventing high-speed collision tunnelling, with deterministic task reallocation (`SEARCH → RESCUE → RETURN`), Wilson 95% statistical benchmarking, and 34 automated `pytest` tests.
+- **Full-Stack AI Focus**: Designed and delivered DroneOps AI end-to-end—from continuous-control SAC training and PySide6/PyQtGraph telemetry dashboards to reproducible PowerShell setup scripts, Ruff linting, and GitHub Actions CI.

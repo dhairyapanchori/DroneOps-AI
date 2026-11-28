@@ -53,12 +53,8 @@ def test_changing_target_changes_goal_features_and_actor_output():
     assert not np.allclose(s1[did, ObsIdx.ASSIGNED_TGT_DIR], s2[did, ObsIdx.ASSIGNED_TGT_DIR])
 
     with torch.no_grad():
-        a1 = trainer.actor.deterministic(
-            trainer._fuse(torch.FloatTensor(s1), trainer.meta, trainer.gnn, trainer.trans)
-        ).numpy()
-        a2 = trainer.actor.deterministic(
-            trainer._fuse(torch.FloatTensor(s2), trainer.meta, trainer.gnn, trainer.trans)
-        ).numpy()
+        a1 = trainer.actor.deterministic(torch.FloatTensor(s1)).numpy()
+        a2 = trainer.actor.deterministic(torch.FloatTensor(s2)).numpy()
     assert not np.allclose(a1[did], a2[did])
 
 

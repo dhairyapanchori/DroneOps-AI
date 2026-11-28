@@ -12,11 +12,8 @@ import utils.config as cfg
 from env.swarm_env import SwarmEnv
 from evaluation.benchmark import run_benchmark
 from evaluation.policies import HeuristicPolicy, ObsIdx, RandomPolicy, SACPolicy
-from ml.gnn.swarm_gnn import SwarmGNN
 from ml.marl.actor import SACActorNet
 from ml.marl.critic import SACCriticNet
-from ml.meta.meta_adapter import MetaAdapter
-from ml.transformer.mission_transformer import MissionTransformer
 from utils.checkpoints import save_checkpoints
 
 
@@ -69,13 +66,10 @@ def test_sac_policy_loading_determinism_and_no_mutation(tmp_path):
     with pytest.raises(FileNotFoundError):
         SACPolicy(checkpoint_dir=str(tmp_path / "missing"))
 
-    actor = SACActorNet(cfg.FUSED_DIM, cfg.ACTION_DIM)
-    critic = SACCriticNet(cfg.FUSED_DIM, cfg.ACTION_DIM)
-    gnn = SwarmGNN(cfg.STATE_DIM)
-    trans = MissionTransformer(cfg.STATE_DIM)
-    meta = MetaAdapter(cfg.STATE_DIM)
+    actor = SACActorNet(cfg.STATE_DIM, cfg.ACTION_DIM)
+    critic = SACCriticNet(cfg.STATE_DIM, cfg.ACTION_DIM)
     ckpt_dir = str(tmp_path / "ckpts")
-    save_checkpoints(ckpt_dir, actor, critic, gnn, trans, meta)
+    save_checkpoints(ckpt_dir, actor, critic)
 
     pol = SACPolicy(checkpoint_dir=ckpt_dir)
     before = copy.deepcopy(pol.actor.state_dict())

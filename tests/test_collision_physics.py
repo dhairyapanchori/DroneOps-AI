@@ -8,11 +8,8 @@ import pytest
 import utils.config as cfg
 from core.drone import Drone
 from env.swarm_env import SwarmEnv
-from ml.gnn.swarm_gnn import SwarmGNN
 from ml.marl.actor import SACActorNet
 from ml.marl.critic import SACCriticNet
-from ml.meta.meta_adapter import MetaAdapter
-from ml.transformer.mission_transformer import MissionTransformer
 from utils.checkpoints import load_checkpoints, save_checkpoints
 
 
@@ -150,16 +147,12 @@ def test_clear_path_and_sustained_contact_deduplication():
 
 
 def test_legacy_physics_checkpoint_rejected_by_default(tmp_path):
-    actor = SACActorNet(cfg.FUSED_DIM, cfg.ACTION_DIM)
-    critic = SACCriticNet(cfg.FUSED_DIM, cfg.ACTION_DIM)
-    gnn = SwarmGNN(cfg.STATE_DIM)
-    trans = MissionTransformer(cfg.STATE_DIM)
-    meta = MetaAdapter(cfg.STATE_DIM)
+    actor = SACActorNet(cfg.STATE_DIM, cfg.ACTION_DIM)
+    critic = SACCriticNet(cfg.STATE_DIM, cfg.ACTION_DIM)
 
     ckpt_dir = str(tmp_path / "legacy_phys")
-    save_checkpoints(ckpt_dir, actor, critic, gnn, trans, meta)
+    save_checkpoints(ckpt_dir, actor, critic)
 
-    # Overwrite physics_version to simulate pre-collision checkpoint
     meta_path = os.path.join(ckpt_dir, "metadata.json")
     with open(meta_path, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -168,7 +161,7 @@ def test_legacy_physics_checkpoint_rejected_by_default(tmp_path):
         json.dump(data, f)
 
     with pytest.raises(ValueError, match="soft_only_v0"):
-        load_checkpoints(ckpt_dir, actor, gnn, trans, meta)
+        load_checkpoints(ckpt_dir, actor)
 
-    loaded = load_checkpoints(ckpt_dir, actor, gnn, trans, meta, allow_legacy_physics=True)
+    loaded = load_checkpoints(ckpt_dir, actor, allow_legacy_physics=True)
     assert loaded["is_legacy_physics"] is True
