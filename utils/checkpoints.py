@@ -10,16 +10,15 @@ from utils.config import (
     BATCH,
     BUFFER_SIZE,
     DRONE_RADIUS,
-    FUSION_ACTOR_INPUT_DIM,
-    FUSION_CRITIC_INPUT_DIM,
-    FUSION_DIM,
     FUSION_MODEL_ARCH,
     GAMMA,
     GNN_EDGE_DIM,
     GNN_HIDDEN_DIM,
+    GNN_MODEL_ARCH,
     GNN_NUM_LAYERS,
     GNN_OUT_DIM,
     GNN_TOP_K,
+    LEARNED_MODEL_ARCHS,
     LR_ACTOR,
     LR_ALPHA,
     LR_CRITIC,
@@ -27,6 +26,7 @@ from utils.config import (
     MAX_STEPS,
     META_ADAPTER_HIDDEN_DIM,
     META_ADAPTER_OUT_DIM,
+    META_MODEL_ARCH,
     MISSION_PLANNING_MODE,
     MODEL_ARCH,
     NUM_DRONES,
@@ -41,6 +41,7 @@ from utils.config import (
     TAU,
     TRANSFORMER_DROPOUT,
     TRANSFORMER_FF_DIM,
+    TRANSFORMER_MODEL_ARCH,
     TRANSFORMER_MODEL_DIM,
     TRANSFORMER_NUM_HEADS,
     TRANSFORMER_NUM_LAYERS,
@@ -88,37 +89,17 @@ def current_metadata(
         },
     }
 
-    if model_arch == FUSION_MODEL_ARCH:
+    if model_arch != MODEL_ARCH:
+        from evaluation.registry import get_policy_spec
+
+        spec = get_policy_spec(model_arch)
         base.update(
             {
-                "fused_dim": FUSION_DIM,
-                "actor_input_dim": FUSION_ACTOR_INPUT_DIM,
-                "critic_input_dim": FUSION_CRITIC_INPUT_DIM,
-                "meta_adapter_config": {
-                    "state_dim": STATE_DIM,
-                    "hidden_dim": META_ADAPTER_HIDDEN_DIM,
-                    "out_dim": META_ADAPTER_OUT_DIM,
-                    "scale_range": [0.5, 1.5],
-                },
-                "gnn_config": {
-                    "in_dim": STATE_DIM,
-                    "hidden_dim": GNN_HIDDEN_DIM,
-                    "out_dim": GNN_OUT_DIM,
-                    "k": GNN_TOP_K,
-                    "num_layers": GNN_NUM_LAYERS,
-                    "edge_dim": GNN_EDGE_DIM,
-                },
-                "transformer_config": {
-                    "in_dim": STATE_DIM,
-                    "model_dim": TRANSFORMER_MODEL_DIM,
-                    "num_heads": TRANSFORMER_NUM_HEADS,
-                    "num_layers": TRANSFORMER_NUM_LAYERS,
-                    "ff_dim": TRANSFORMER_FF_DIM,
-                    "dropout": TRANSFORMER_DROPOUT,
-                    "out_dim": TRANSFORMER_OUT_DIM,
-                },
-                "actor_config": {"in_dim": FUSION_ACTOR_INPUT_DIM, "action_dim": ACTION_DIM},
-                "critic_config": {"in_dim": FUSION_CRITIC_INPUT_DIM, "action_dim": ACTION_DIM},
+                "fused_dim": spec.feature_dim,
+                "actor_input_dim": spec.actor_input_dim,
+                "critic_input_dim": spec.critic_input_dim,
+                "actor_config": {"in_dim": spec.actor_input_dim, "action_dim": ACTION_DIM},
+                "critic_config": {"in_dim": spec.critic_input_dim, "action_dim": ACTION_DIM},
                 "training_config": {
                     "lr_actor": LR_ACTOR,
                     "lr_critic": LR_CRITIC,
@@ -133,6 +114,32 @@ def current_metadata(
                 },
             }
         )
+        if model_arch in (META_MODEL_ARCH, FUSION_MODEL_ARCH):
+            base["meta_adapter_config"] = {
+                "state_dim": STATE_DIM,
+                "hidden_dim": META_ADAPTER_HIDDEN_DIM,
+                "out_dim": META_ADAPTER_OUT_DIM,
+                "scale_range": [0.5, 1.5],
+            }
+        if model_arch in (GNN_MODEL_ARCH, FUSION_MODEL_ARCH):
+            base["gnn_config"] = {
+                "in_dim": STATE_DIM,
+                "hidden_dim": GNN_HIDDEN_DIM,
+                "out_dim": GNN_OUT_DIM,
+                "k": GNN_TOP_K,
+                "num_layers": GNN_NUM_LAYERS,
+                "edge_dim": GNN_EDGE_DIM,
+            }
+        if model_arch in (TRANSFORMER_MODEL_ARCH, FUSION_MODEL_ARCH):
+            base["transformer_config"] = {
+                "in_dim": STATE_DIM,
+                "model_dim": TRANSFORMER_MODEL_DIM,
+                "num_heads": TRANSFORMER_NUM_HEADS,
+                "num_layers": TRANSFORMER_NUM_LAYERS,
+                "ff_dim": TRANSFORMER_FF_DIM,
+                "dropout": TRANSFORMER_DROPOUT,
+                "out_dim": TRANSFORMER_OUT_DIM,
+            }
 
     return base
 
@@ -177,9 +184,9 @@ def save_checkpoints(
     encoder=None,
     model_arch: str = MODEL_ARCH,
 ) -> str:
-    """Save Actor, optional Critic, optional FusionEncoder, plus metadata.json atomically."""
-    if model_arch == FUSION_MODEL_ARCH and encoder is None:
-        raise ValueError("Saving a 'fusion_sac_v1' checkpoint requires an encoder module.")
+    """Save Actor, optional Critic, optional encoder, plus metadata.json atomically."""
+    if model_arch in LEARNED_MODEL_ARCHS and model_arch != MODEL_ARCH and encoder is None:
+        raise ValueError(f"Saving a '{model_arch}' checkpoint requires an encoder module.")
 
     os.makedirs(checkpoint_dir, exist_ok=True)
     _atomic_torch_save(
@@ -251,17 +258,14 @@ def _validate_metadata(
         "obs_schema_version",
         "mission_planning_mode",
     ]
-    if target_arch == FUSION_MODEL_ARCH:
-        check_keys.extend(
-            [
-                "fused_dim",
-                "actor_input_dim",
-                "critic_input_dim",
-                "meta_adapter_config",
-                "gnn_config",
-                "transformer_config",
-            ]
-        )
+    if target_arch != MODEL_ARCH:
+        check_keys.extend(["fused_dim", "actor_input_dim", "critic_input_dim"])
+    if target_arch in (META_MODEL_ARCH, FUSION_MODEL_ARCH):
+        check_keys.append("meta_adapter_config")
+    if target_arch in (GNN_MODEL_ARCH, FUSION_MODEL_ARCH):
+        check_keys.append("gnn_config")
+    if target_arch in (TRANSFORMER_MODEL_ARCH, FUSION_MODEL_ARCH):
+        check_keys.append("transformer_config")
 
     mismatches = [
         f"{k}: saved={saved.get(k)} vs expected={expected[k]}"
@@ -306,15 +310,16 @@ def load_checkpoints(
         expected_model_arch=expected_model_arch,
     )
     saved_arch = meta_info["saved"].get("model_arch", MODEL_ARCH)
-    if saved_arch == FUSION_MODEL_ARCH and encoder is None:
+    uses_encoder = saved_arch != MODEL_ARCH
+    if uses_encoder and encoder is None:
         raise ValueError(
-            f"Checkpoint in '{checkpoint_dir}' uses '{FUSION_MODEL_ARCH}', "
-            "which requires passing a FusionEncoder instance to load_checkpoints()."
+            f"Checkpoint in '{checkpoint_dir}' uses '{saved_arch}', "
+            "which requires passing an encoder instance to load_checkpoints()."
         )
-    if saved_arch == MODEL_ARCH and encoder is not None:
+    if not uses_encoder and encoder is not None:
         raise ValueError(
             f"Checkpoint in '{checkpoint_dir}' uses '{MODEL_ARCH}' (20-D MLP), "
-            "which cannot be loaded with a FusionEncoder."
+            "which cannot be loaded with an encoder."
         )
 
     targets = {"actor": actor}

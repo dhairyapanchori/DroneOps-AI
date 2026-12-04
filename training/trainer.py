@@ -14,10 +14,8 @@ import torch.nn.functional as F
 from tqdm import tqdm
 
 from env.swarm_env import SwarmEnv
+from evaluation.registry import build_actor_critic, build_encoder
 from metrics.logger import Metrics
-from ml.marl.actor import SACActorNet
-from ml.marl.critic import SACCriticNet
-from ml.representation.fusion_encoder import FusionEncoder
 from utils.checkpoints import (
     DEFAULT_CHECKPOINT_DIR,
     load_training_state,
@@ -29,9 +27,6 @@ from utils.config import (
     BATCH,
     BUFFER_SIZE,
     EVAL_EVERY,
-    FUSION_ACTOR_INPUT_DIM,
-    FUSION_DIM,
-    FUSION_MODEL_ARCH,
     GAMMA,
     LR_ACTOR,
     LR_ALPHA,
@@ -41,7 +36,6 @@ from utils.config import (
     NUM_DRONES,
     REWARD_SCALE,
     SAVE_EVERY,
-    STATE_DIM,
     SUPPORTED_MODEL_ARCHS,
     TARGET_ENTROPY,
     TAU,
@@ -80,18 +74,14 @@ class Trainer:
         self.env = SwarmEnv(seed=seed)
         self.planner = self.env.planner
 
-        if self.model_arch == FUSION_MODEL_ARCH:
-            self.encoder = FusionEncoder()
+        self.encoder = build_encoder(self.model_arch)
+        if self.encoder is not None:
             self.encoder_target = copy.deepcopy(self.encoder)
             for p in self.encoder_target.parameters():
                 p.requires_grad = False
-            self.actor = SACActorNet(FUSION_ACTOR_INPUT_DIM, ACTION_DIM)
-            self.critic = SACCriticNet(FUSION_DIM, ACTION_DIM)
         else:
-            self.encoder = None
             self.encoder_target = None
-            self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
-            self.critic = SACCriticNet(STATE_DIM, ACTION_DIM)
+        self.actor, self.critic = build_actor_critic(self.model_arch)
 
         self.critic_target = copy.deepcopy(self.critic)
         for p in self.critic_target.parameters():
@@ -192,8 +182,9 @@ class Trainer:
         s_mask = s[..., 5] > 0.5
         ns_mask = ns[..., 5] > 0.5
 
+        feat_dim = self.encoder.out_dim
         with torch.no_grad():
-            ns_fused = self.encoder_target(ns, ns_mask).reshape(-1, FUSION_DIM)
+            ns_fused = self.encoder_target(ns, ns_mask).reshape(-1, feat_dim)
             next_a, next_logp = self.actor.sample(ns_fused)
             q1_next, q2_next = self.critic_target(ns_fused, next_a)
             q_next = torch.min(q1_next, q2_next) - self.alpha.detach() * next_logp
@@ -201,7 +192,7 @@ class Trainer:
             d_flat = d.reshape(-1, 1)
             q_target = r_flat + GAMMA * (1.0 - d_flat) * q_next
 
-        s_fused = self.encoder(s, s_mask).reshape(-1, FUSION_DIM)
+        s_fused = self.encoder(s, s_mask).reshape(-1, feat_dim)
         a_flat = a.reshape(-1, ACTION_DIM)
         q1_pred, q2_pred = self.critic(s_fused, a_flat)
         c_loss = F.mse_loss(q1_pred, q_target) + F.mse_loss(q2_pred, q_target)

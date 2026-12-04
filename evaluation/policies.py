@@ -5,15 +5,12 @@ import numpy as np
 import torch
 
 from core.drone import DIST_SCALE
+from evaluation.registry import build_encoder, get_policy_spec
 from ml.marl.actor import SACActorNet
-from ml.representation.fusion_encoder import FusionEncoder
 from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints, read_checkpoint_metadata
 from utils.config import (
     ACTION_DIM,
-    FUSION_ACTOR_INPUT_DIM,
-    FUSION_MODEL_ARCH,
     MODEL_ARCH,
-    STATE_DIM,
 )
 
 
@@ -129,29 +126,27 @@ class SACPolicy:
         self,
         checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
         allow_legacy_physics: bool = False,
+        expected_model_arch: str | None = None,
     ):
         saved_meta = read_checkpoint_metadata(checkpoint_dir)
         self.model_arch = saved_meta.get("model_arch", MODEL_ARCH)
-        if self.model_arch == FUSION_MODEL_ARCH:
-            self.encoder = FusionEncoder()
-            self.actor = SACActorNet(FUSION_ACTOR_INPUT_DIM, ACTION_DIM)
-            info = load_checkpoints(
-                checkpoint_dir,
-                actor=self.actor,
-                encoder=self.encoder,
-                allow_legacy_physics=allow_legacy_physics,
-                expected_model_arch=FUSION_MODEL_ARCH,
+        if expected_model_arch is not None and self.model_arch != expected_model_arch:
+            raise ValueError(
+                f"Expected checkpoint architecture '{expected_model_arch}', "
+                f"but '{checkpoint_dir}' contains '{self.model_arch}'."
             )
+        spec = get_policy_spec(self.model_arch)
+        self.encoder = build_encoder(self.model_arch)
+        self.actor = SACActorNet(spec.actor_input_dim, ACTION_DIM)
+        info = load_checkpoints(
+            checkpoint_dir,
+            actor=self.actor,
+            encoder=self.encoder,
+            allow_legacy_physics=allow_legacy_physics,
+            expected_model_arch=self.model_arch,
+        )
+        if self.encoder is not None:
             self.encoder.eval()
-        else:
-            self.encoder = None
-            self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
-            info = load_checkpoints(
-                checkpoint_dir,
-                actor=self.actor,
-                allow_legacy_physics=allow_legacy_physics,
-                expected_model_arch=MODEL_ARCH,
-            )
         self.metadata = info["metadata"]
         self.is_legacy_physics = info["is_legacy_physics"]
         self.actor.eval()
