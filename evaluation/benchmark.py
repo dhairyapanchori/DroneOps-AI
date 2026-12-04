@@ -4,12 +4,17 @@ import csv
 import json
 import math
 import os
+import platform
+import subprocess
+import sys
 import numpy as np
+import torch
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from env.swarm_env import SwarmEnv
+import utils.config as cfg
 from utils.config import NUM_DRONES, PHYSICS_VERSION
 
 
@@ -210,8 +215,50 @@ def run_benchmark(
         writer.writeheader()
         writer.writerows(all_records)
 
-    # 2. Aggregated JSON
+    # 2. Aggregated JSON + provenance & config snapshot
+    try:
+        git_commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except Exception:
+        git_commit = "unknown"
+
+    env_meta = {
+        "python_version": sys.version.split()[0],
+        "torch_version": torch.__version__,
+        "numpy_version": np.__version__,
+        "platform": platform.platform(),
+        "cuda_available": torch.cuda.is_available(),
+    }
+    config_snapshot = {
+        "num_drones": cfg.NUM_DRONES,
+        "state_dim": cfg.STATE_DIM,
+        "action_dim": cfg.ACTION_DIM,
+        "model_arch": cfg.MODEL_ARCH,
+        "obs_schema_version": cfg.OBS_SCHEMA_VERSION,
+        "mission_planning_mode": cfg.MISSION_PLANNING_MODE,
+        "physics_version": cfg.PHYSICS_VERSION,
+        "physics_substeps": cfg.PHYSICS_SUBSTEPS,
+        "max_steps": cfg.MAX_STEPS,
+        "gamma": cfg.GAMMA,
+        "tau": cfg.TAU,
+        "batch": cfg.BATCH,
+        "drone_radius": cfg.DRONE_RADIUS,
+        "obstacle_radius": cfg.OBSTACLE_RADIUS,
+        "obstacle_body_radius": cfg.OBSTACLE_BODY_RADIUS,
+    }
+    snapshot_path = os.path.join(output_dir, "config_snapshot.json")
+    with open(snapshot_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {"git_commit": git_commit, "environment": env_meta, "config": config_snapshot},
+            f,
+            indent=2,
+        )
+
     json_payload = {
+        "git_commit": git_commit,
+        "environment": env_meta,
+        "config_snapshot": config_snapshot,
         "physics_version": PHYSICS_VERSION,
         "episodes": episodes,
         "seed_start": seed_start,
