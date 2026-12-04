@@ -246,25 +246,36 @@ class Trainer:
 
     def _validate(self):
         """Evaluate current Actor deterministically on fixed VAL_SEEDS (Phase 3)."""
+        actor_was_training = self.actor.training
+        enc_was_training = self.encoder.training if self.encoder is not None else False
+        self.actor.eval()
+        if self.encoder is not None:
+            self.encoder.eval()
+
         val_env = SwarmEnv()
         val_env.curriculum_ep = 225
         succs, covs, cols, rews, engs = [], [], [], [], []
-        for seed in VAL_SEEDS:
-            s = val_env.reset(seed=seed)
-            ep_r = 0.0
-            done = False
-            while not done:
-                with torch.no_grad():
-                    feat = self._encode_obs(s)
-                    a = self.actor.deterministic(feat).numpy()
-                s, r, done = val_env.step(a)
-                ep_r += float(r.mean())
-            m = val_env.episode_metrics()
-            succs.append(1.0 if m["mission_success"] else 0.0)
-            covs.append(m["unique_target_coverage"])
-            cols.append(float(m["total_collisions"]))
-            rews.append(ep_r)
-            engs.append(m["mean_energy"])
+        try:
+            for seed in VAL_SEEDS:
+                s = val_env.reset(seed=seed)
+                ep_r = 0.0
+                done = False
+                while not done:
+                    with torch.no_grad():
+                        feat = self._encode_obs(s)
+                        a = self.actor.deterministic(feat).numpy()
+                    s, r, done = val_env.step(a)
+                    ep_r += float(r.mean())
+                m = val_env.episode_metrics()
+                succs.append(1.0 if m["mission_success"] else 0.0)
+                covs.append(m["unique_target_coverage"])
+                cols.append(float(m["total_collisions"]))
+                rews.append(ep_r)
+                engs.append(m["mean_energy"])
+        finally:
+            self.actor.train(actor_was_training)
+            if self.encoder is not None:
+                self.encoder.train(enc_was_training)
 
         score = (
             float(np.mean(succs)),

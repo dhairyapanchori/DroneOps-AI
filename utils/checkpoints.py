@@ -2,6 +2,7 @@
 
 import json
 import os
+import pickle
 import torch
 
 from utils.config import (
@@ -136,6 +137,37 @@ def current_metadata(
     return base
 
 
+def _atomic_torch_save(obj, target_path: str) -> None:
+    """Write a PyTorch artifact to a temporary file and atomically replace target_path."""
+    tmp_path = f"{target_path}.tmp.{os.getpid()}"
+    try:
+        torch.save(obj, tmp_path)
+        os.replace(tmp_path, target_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _atomic_json_dump(data: dict, target_path: str) -> None:
+    """Write JSON to a temporary file, flush, and atomically replace target_path."""
+    tmp_path = f"{target_path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def save_checkpoints(
     checkpoint_dir: str,
     actor,
@@ -145,28 +177,32 @@ def save_checkpoints(
     encoder=None,
     model_arch: str = MODEL_ARCH,
 ) -> str:
-    """Save Actor, optional Critic, optional FusionEncoder, plus metadata.json."""
+    """Save Actor, optional Critic, optional FusionEncoder, plus metadata.json atomically."""
     if model_arch == FUSION_MODEL_ARCH and encoder is None:
         raise ValueError("Saving a 'fusion_sac_v1' checkpoint requires an encoder module.")
 
     os.makedirs(checkpoint_dir, exist_ok=True)
-    torch.save(actor.state_dict(), os.path.join(checkpoint_dir, CHECKPOINT_FILES["actor"]))
+    _atomic_torch_save(
+        actor.state_dict(), os.path.join(checkpoint_dir, CHECKPOINT_FILES["actor"])
+    )
     if critic is not None:
-        torch.save(critic.state_dict(), os.path.join(checkpoint_dir, CHECKPOINT_FILES["critic"]))
+        _atomic_torch_save(
+            critic.state_dict(), os.path.join(checkpoint_dir, CHECKPOINT_FILES["critic"])
+        )
     if encoder is not None:
-        torch.save(encoder.state_dict(), os.path.join(checkpoint_dir, CHECKPOINT_FILES["encoder"]))
+        _atomic_torch_save(
+            encoder.state_dict(), os.path.join(checkpoint_dir, CHECKPOINT_FILES["encoder"])
+        )
 
     meta_path = os.path.join(checkpoint_dir, METADATA_FILENAME)
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(
-            current_metadata(
-                training_seed=training_seed,
-                training_episodes=training_episodes,
-                model_arch=model_arch,
-            ),
-            f,
-            indent=2,
-        )
+    _atomic_json_dump(
+        current_metadata(
+            training_seed=training_seed,
+            training_episodes=training_episodes,
+            model_arch=model_arch,
+        ),
+        meta_path,
+    )
     return checkpoint_dir
 
 
@@ -184,8 +220,14 @@ def read_checkpoint_metadata(checkpoint_dir: str) -> dict:
             "Legacy or unversioned checkpoints cannot be loaded safely. "
             "Please retrain with `python main.py`."
         )
-    with open(meta_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"Corrupt or unreadable metadata file '{meta_path}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid metadata format in '{meta_path}': expected JSON object.")
+    return data
 
 
 def _validate_metadata(
@@ -210,7 +252,16 @@ def _validate_metadata(
         "mission_planning_mode",
     ]
     if target_arch == FUSION_MODEL_ARCH:
-        check_keys.extend(["fused_dim", "actor_input_dim", "critic_input_dim"])
+        check_keys.extend(
+            [
+                "fused_dim",
+                "actor_input_dim",
+                "critic_input_dim",
+                "meta_adapter_config",
+                "gnn_config",
+                "transformer_config",
+            ]
+        )
 
     mismatches = [
         f"{k}: saved={saved.get(k)} vs expected={expected[k]}"
@@ -279,10 +330,13 @@ def load_checkpoints(
             raise FileNotFoundError(
                 f"Missing checkpoint file '{path}'. Run `python main.py` to retrain."
             )
-        state = torch.load(path, map_location="cpu", weights_only=True)
+        try:
+            state = torch.load(path, map_location="cpu", weights_only=True)
+        except (RuntimeError, EOFError, pickle.UnpicklingError, OSError, ValueError) as exc:
+            raise ValueError(f"Corrupt or unreadable checkpoint file '{path}': {exc}") from exc
         try:
             net.load_state_dict(state)
-        except RuntimeError as exc:
+        except (RuntimeError, TypeError, AttributeError) as exc:
             raise ValueError(
                 f"Incompatible tensor shapes in '{path}': {exc}. "
                 "Please retrain with `python main.py`."
@@ -300,21 +354,19 @@ def save_training_state(
     training_episodes: int | None = None,
     model_arch: str = MODEL_ARCH,
 ) -> str:
-    """Save full resumable training state (models, targets, optimizers, RNG, replay buffer)."""
+    """Save full resumable training state atomically (models, targets, optimizers, RNG, replay buffer)."""
     os.makedirs(latest_dir, exist_ok=True)
-    torch.save(state, os.path.join(latest_dir, "training_state.pt"))
-    torch.save(replay_buffer_items, os.path.join(latest_dir, "replay_buffer.pt"))
+    _atomic_torch_save(state, os.path.join(latest_dir, "training_state.pt"))
+    _atomic_torch_save(replay_buffer_items, os.path.join(latest_dir, "replay_buffer.pt"))
     meta_path = os.path.join(latest_dir, METADATA_FILENAME)
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(
-            current_metadata(
-                training_seed=training_seed,
-                training_episodes=training_episodes,
-                model_arch=model_arch,
-            ),
-            f,
-            indent=2,
-        )
+    _atomic_json_dump(
+        current_metadata(
+            training_seed=training_seed,
+            training_episodes=training_episodes,
+            model_arch=model_arch,
+        ),
+        meta_path,
+    )
     return latest_dir
 
 
@@ -338,6 +390,9 @@ def load_training_state(
             f"Incomplete resumable checkpoint in '{latest_dir}' "
             "(missing training_state.pt or replay_buffer.pt)."
         )
-    state = torch.load(state_path, map_location="cpu", weights_only=False)
-    buf_items = torch.load(buf_path, map_location="cpu", weights_only=False)
+    try:
+        state = torch.load(state_path, map_location="cpu", weights_only=False)
+        buf_items = torch.load(buf_path, map_location="cpu", weights_only=False)
+    except (RuntimeError, EOFError, pickle.UnpicklingError, OSError, ValueError) as exc:
+        raise ValueError(f"Corrupt resumable checkpoint in '{latest_dir}': {exc}") from exc
     return state, buf_items, meta_info["saved"]
