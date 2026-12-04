@@ -12,6 +12,8 @@ class SACCriticNet(nn.Module):
     """
     def __init__(self, in_dim, action_dim):
         super().__init__()
+        self.in_dim = int(in_dim)
+        self.action_dim = int(action_dim)
         def _net():
             return nn.Sequential(
                 nn.Linear(in_dim + action_dim, 256), nn.ReLU(),

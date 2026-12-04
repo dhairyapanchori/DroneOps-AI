@@ -17,6 +17,7 @@ from env.swarm_env import SwarmEnv
 from metrics.logger import Metrics
 from ml.marl.actor import SACActorNet
 from ml.marl.critic import SACCriticNet
+from ml.representation.fusion_encoder import FusionEncoder
 from utils.checkpoints import (
     DEFAULT_CHECKPOINT_DIR,
     load_training_state,
@@ -28,15 +29,20 @@ from utils.config import (
     BATCH,
     BUFFER_SIZE,
     EVAL_EVERY,
+    FUSION_ACTOR_INPUT_DIM,
+    FUSION_DIM,
+    FUSION_MODEL_ARCH,
     GAMMA,
     LR_ACTOR,
     LR_ALPHA,
     LR_CRITIC,
     MAX_EPISODES,
+    MODEL_ARCH,
     NUM_DRONES,
     REWARD_SCALE,
     SAVE_EVERY,
     STATE_DIM,
+    SUPPORTED_MODEL_ARCHS,
     TARGET_ENTROPY,
     TAU,
     VAL_SEEDS,
@@ -56,7 +62,13 @@ class Trainer:
         seed: int | None = None,
         max_episodes: int | None = None,
         checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
+        model_arch: str = MODEL_ARCH,
     ):
+        if model_arch not in SUPPORTED_MODEL_ARCHS:
+            raise ValueError(
+                f"Unsupported model_arch '{model_arch}'. Expected one of {SUPPORTED_MODEL_ARCHS}."
+            )
+        self.model_arch = model_arch
         self.seed = seed
         self.max_episodes = max_episodes if max_episodes is not None else MAX_EPISODES
         self.checkpoint_dir = checkpoint_dir
@@ -68,8 +80,19 @@ class Trainer:
         self.env = SwarmEnv(seed=seed)
         self.planner = self.env.planner
 
-        self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
-        self.critic = SACCriticNet(STATE_DIM, ACTION_DIM)
+        if self.model_arch == FUSION_MODEL_ARCH:
+            self.encoder = FusionEncoder()
+            self.encoder_target = copy.deepcopy(self.encoder)
+            for p in self.encoder_target.parameters():
+                p.requires_grad = False
+            self.actor = SACActorNet(FUSION_ACTOR_INPUT_DIM, ACTION_DIM)
+            self.critic = SACCriticNet(FUSION_DIM, ACTION_DIM)
+        else:
+            self.encoder = None
+            self.encoder_target = None
+            self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
+            self.critic = SACCriticNet(STATE_DIM, ACTION_DIM)
+
         self.critic_target = copy.deepcopy(self.critic)
         for p in self.critic_target.parameters():
             p.requires_grad = False
@@ -79,7 +102,10 @@ class Trainer:
         self.target_entropy = torch.tensor(TARGET_ENTROPY)
 
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=LR_ACTOR)
-        self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=LR_CRITIC)
+        critic_params = list(self.critic.parameters())
+        if self.encoder is not None:
+            critic_params.extend(self.encoder.parameters())
+        self.critic_opt = torch.optim.Adam(critic_params, lr=LR_CRITIC)
         self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=LR_ALPHA)
 
         self.buf = ReplayBuffer(BUFFER_SIZE)
@@ -107,10 +133,21 @@ class Trainer:
         for po, pt in zip(online.parameters(), target.parameters()):
             pt.data.copy_(TAU * po.data + (1.0 - TAU) * pt.data)
 
+    def _encode_obs(self, obs_np):
+        """Convert (6, 20) observation array into Actor input features."""
+        s_t = torch.as_tensor(obs_np, dtype=torch.float32)
+        if self.encoder is None:
+            return s_t
+        alive_mask = s_t[:, 5] > 0.5
+        return self.encoder(s_t, alive_mask)
+
     def _update(self):
         """One SAC gradient step: critic -> actor -> temperature -> target sync."""
         if len(self.buf) < WARMUP_STEPS:
             return None, None, None, None
+
+        if self.encoder is not None:
+            return self._update_fusion()
 
         s, a, r, ns, d = self.buf.sample(BATCH)
 
@@ -149,6 +186,64 @@ class Trainer:
 
         return c_loss.item() / 2, a_loss.item(), self.alpha.item(), alpha_loss.item()
 
+    def _update_fusion(self):
+        """One Fusion-SAC step: Critic trains online encoder; Actor receives detached features."""
+        s, a, r, ns, d = self.buf.sample_swarm(BATCH)
+        s_mask = s[..., 5] > 0.5
+        ns_mask = ns[..., 5] > 0.5
+
+        with torch.no_grad():
+            ns_fused = self.encoder_target(ns, ns_mask).reshape(-1, FUSION_DIM)
+            next_a, next_logp = self.actor.sample(ns_fused)
+            q1_next, q2_next = self.critic_target(ns_fused, next_a)
+            q_next = torch.min(q1_next, q2_next) - self.alpha.detach() * next_logp
+            r_flat = r.reshape(-1, 1)
+            d_flat = d.reshape(-1, 1)
+            q_target = r_flat + GAMMA * (1.0 - d_flat) * q_next
+
+        s_fused = self.encoder(s, s_mask).reshape(-1, FUSION_DIM)
+        a_flat = a.reshape(-1, ACTION_DIM)
+        q1_pred, q2_pred = self.critic(s_fused, a_flat)
+        c_loss = F.mse_loss(q1_pred, q_target) + F.mse_loss(q2_pred, q_target)
+
+        self.critic_opt.zero_grad()
+        c_loss.backward()
+        torch.nn.utils.clip_grad_norm_(
+            list(self.critic.parameters()) + list(self.encoder.parameters()), 1.0
+        )
+        self.critic_opt.step()
+
+        # Detach fused features so the Actor update never mutates encoder weights,
+        # and freeze Critic params so Critic grads are not accumulated during Actor backward.
+        s_fused_det = s_fused.detach()
+        for p in self.critic.parameters():
+            p.requires_grad_(False)
+        try:
+            a_new, logp_new = self.actor.sample(s_fused_det)
+            q1_new = self.critic.q1_only(s_fused_det, a_new)
+            a_loss = (self.alpha.detach() * logp_new - q1_new).mean()
+
+            self.actor_opt.zero_grad()
+            a_loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 1.0)
+            self.actor_opt.step()
+        finally:
+            for p in self.critic.parameters():
+                p.requires_grad_(True)
+
+        with torch.no_grad():
+            _, logp_new2 = self.actor.sample(s_fused_det)
+        alpha_loss = (-self.log_alpha * (logp_new2 + self.target_entropy)).mean()
+
+        self.alpha_opt.zero_grad()
+        alpha_loss.backward()
+        self.alpha_opt.step()
+
+        self._soft_update(self.critic, self.critic_target)
+        self._soft_update(self.encoder, self.encoder_target)
+
+        return c_loss.item() / 2, a_loss.item(), self.alpha.item(), alpha_loss.item()
+
     def _validate(self):
         """Evaluate current Actor deterministically on fixed VAL_SEEDS (Phase 3)."""
         val_env = SwarmEnv()
@@ -160,7 +255,8 @@ class Trainer:
             done = False
             while not done:
                 with torch.no_grad():
-                    a = self.actor.deterministic(torch.FloatTensor(s)).numpy()
+                    feat = self._encode_obs(s)
+                    a = self.actor.deterministic(feat).numpy()
                 s, r, done = val_env.step(a)
                 ep_r += float(r.mean())
             m = val_env.episode_metrics()
@@ -186,19 +282,25 @@ class Trainer:
         }
 
     def _capture_snapshot(self):
-        return {
+        snap = {
             "actor": copy.deepcopy(self.actor.state_dict()),
             "critic": copy.deepcopy(self.critic.state_dict()),
         }
+        if self.encoder is not None:
+            snap["encoder"] = copy.deepcopy(self.encoder.state_dict())
+        return snap
 
     def _restore_snapshot(self, snap):
         self.actor.load_state_dict(snap["actor"])
         self.critic.load_state_dict(snap["critic"])
+        if self.encoder is not None and "encoder" in snap:
+            self.encoder.load_state_dict(snap["encoder"])
 
     def save_latest(self, next_ep: int):
         """Save full resumable training state into `<checkpoint_dir>/latest/`."""
         latest_dir = os.path.join(self.checkpoint_dir, "latest")
         state = {
+            "model_arch": self.model_arch,
             "next_ep": next_ep,
             "total_steps": self.total_steps,
             "best_ep_reward": self.best_ep_reward,
@@ -208,6 +310,8 @@ class Trainer:
             "actor": self.actor.state_dict(),
             "critic": self.critic.state_dict(),
             "critic_target": self.critic_target.state_dict(),
+            "encoder": self.encoder.state_dict() if self.encoder is not None else None,
+            "encoder_target": self.encoder_target.state_dict() if self.encoder_target is not None else None,
             "log_alpha": self.log_alpha.detach().clone(),
             "actor_opt": self.actor_opt.state_dict(),
             "critic_opt": self.critic_opt.state_dict(),
@@ -224,12 +328,15 @@ class Trainer:
             replay_buffer_items=list(self.buf.buf),
             training_seed=self.seed,
             training_episodes=self.max_episodes,
+            model_arch=self.model_arch,
         )
         return latest_dir
 
     def resume_from(self, latest_dir: str):
         """Restore full training state and replay buffer from `latest_dir`."""
-        state, buf_items, _ = load_training_state(latest_dir)
+        state, buf_items, _ = load_training_state(
+            latest_dir, expected_model_arch=self.model_arch
+        )
         self.start_ep = int(state["next_ep"])
         self.current_ep = self.start_ep
         self.total_steps = int(state["total_steps"])
@@ -241,6 +348,9 @@ class Trainer:
         self.actor.load_state_dict(state["actor"])
         self.critic.load_state_dict(state["critic"])
         self.critic_target.load_state_dict(state["critic_target"])
+        if self.encoder is not None:
+            self.encoder.load_state_dict(state["encoder"])
+            self.encoder_target.load_state_dict(state["encoder_target"])
 
         with torch.no_grad():
             self.log_alpha.copy_(state["log_alpha"])
@@ -307,12 +417,12 @@ class Trainer:
             done = False
 
             while not done:
-                s_t = torch.FloatTensor(s)
                 with torch.no_grad():
                     if self.total_steps < WARMUP_STEPS:
                         a = np.random.uniform(-1, 1, (NUM_DRONES, ACTION_DIM)).astype(np.float32)
                     else:
-                        a = self.actor.sample(s_t)[0].numpy()
+                        feat = self._encode_obs(s)
+                        a = self.actor.sample(feat)[0].numpy()
 
                 ns, r, done = self.env.step(a)
                 term_arr = self.env.terminated.astype(np.float32)
@@ -396,6 +506,8 @@ class Trainer:
                         self.actor, self.critic,
                         training_seed=self.seed,
                         training_episodes=ep + 1,
+                        encoder=self.encoder,
+                        model_arch=self.model_arch,
                     )
                     print(
                         f"  [Validation] New best snapshot at ep {ep+1}: "
@@ -417,6 +529,8 @@ class Trainer:
             self.actor, self.critic,
             training_seed=self.seed,
             training_episodes=self.max_episodes,
+            encoder=self.encoder,
+            model_arch=self.model_arch,
         )
         self._save_training_artifacts()
         print(f"Saved best checkpoints + metadata to '{ckpt_dir}/'")

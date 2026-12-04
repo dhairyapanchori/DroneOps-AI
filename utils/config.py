@@ -5,6 +5,8 @@ NUM_DRONES = 6
 STATE_DIM  = 20
 ACTION_DIM = 2
 MODEL_ARCH = "mlp_sac_v1"
+FUSION_MODEL_ARCH = "fusion_sac_v1"
+SUPPORTED_MODEL_ARCHS = (MODEL_ARCH, FUSION_MODEL_ARCH)
 OBS_SCHEMA_VERSION    = "goal_conditioned_v1"
 MISSION_PLANNING_MODE = "goal_conditioned_task_engine"
 

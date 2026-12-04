@@ -20,6 +20,8 @@ class SACActorNet(nn.Module):
     """
     def __init__(self, in_dim, action_dim):
         super().__init__()
+        self.in_dim = int(in_dim)
+        self.action_dim = int(action_dim)
         self.net = nn.Sequential(
             nn.Linear(in_dim, 256), nn.ReLU(),
             nn.Linear(256, 256),    nn.ReLU(),

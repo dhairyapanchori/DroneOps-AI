@@ -35,5 +35,21 @@ class ReplayBuffer:
         d  = to_t(dones).view(-1, 1)
         return s, a, r, ns, d
 
+    def sample_swarm(self, batch_size):
+        """Sample `batch_size` swarm steps preserving ``(B, N, ...)`` swarm structure."""
+        batch = random.sample(self.buf, batch_size)
+        states, actions, rewards, next_states, dones = zip(*batch)
+
+        def to_t(lst):
+            return torch.tensor(np.array(lst), dtype=torch.float32)
+
+        return (
+            to_t(states),
+            to_t(actions),
+            to_t(rewards),
+            to_t(next_states),
+            to_t(dones),
+        )
+
     def __len__(self):
         return len(self.buf)

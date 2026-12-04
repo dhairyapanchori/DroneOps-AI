@@ -1,4 +1,4 @@
-"""Checkpoint saving, loading, and compatibility validation for simplified MLP SAC."""
+"""Checkpoint saving, loading, and compatibility validation for MLP-SAC and Fusion-SAC."""
 
 import json
 import os
@@ -6,9 +6,26 @@ import torch
 
 from utils.config import (
     ACTION_DIM,
+    BATCH,
+    BUFFER_SIZE,
     DRONE_RADIUS,
+    FUSION_ACTOR_INPUT_DIM,
+    FUSION_CRITIC_INPUT_DIM,
+    FUSION_DIM,
+    FUSION_MODEL_ARCH,
+    GAMMA,
+    GNN_EDGE_DIM,
+    GNN_HIDDEN_DIM,
+    GNN_NUM_LAYERS,
+    GNN_OUT_DIM,
+    GNN_TOP_K,
+    LR_ACTOR,
+    LR_ALPHA,
+    LR_CRITIC,
     MAX_EPISODES,
     MAX_STEPS,
+    META_ADAPTER_HIDDEN_DIM,
+    META_ADAPTER_OUT_DIM,
     MISSION_PLANNING_MODE,
     MODEL_ARCH,
     NUM_DRONES,
@@ -16,7 +33,18 @@ from utils.config import (
     OBSTACLE_BODY_RADIUS,
     OBSTACLE_RADIUS,
     PHYSICS_VERSION,
+    REWARD_SCALE,
     STATE_DIM,
+    SUPPORTED_MODEL_ARCHS,
+    TARGET_ENTROPY,
+    TAU,
+    TRANSFORMER_DROPOUT,
+    TRANSFORMER_FF_DIM,
+    TRANSFORMER_MODEL_DIM,
+    TRANSFORMER_NUM_HEADS,
+    TRANSFORMER_NUM_LAYERS,
+    TRANSFORMER_OUT_DIM,
+    WARMUP_STEPS,
 )
 
 DEFAULT_CHECKPOINT_DIR = "checkpoints"
@@ -25,17 +53,24 @@ METADATA_FILENAME = "metadata.json"
 CHECKPOINT_FILES = {
     "actor": "actor_trained.pth",
     "critic": "critic_trained.pth",
+    "encoder": "encoder_trained.pth",
 }
 
 
 def current_metadata(
     training_seed: int | None = None,
     training_episodes: int | None = None,
+    model_arch: str = MODEL_ARCH,
 ) -> dict:
     """Return architecture, physics, and provenance metadata."""
-    return {
-        "version": 4,
-        "model_arch": MODEL_ARCH,
+    if model_arch not in SUPPORTED_MODEL_ARCHS:
+        raise ValueError(
+            f"Unsupported model_arch '{model_arch}'. Expected one of {SUPPORTED_MODEL_ARCHS}."
+        )
+
+    base = {
+        "version": 4 if model_arch == MODEL_ARCH else 5,
+        "model_arch": model_arch,
         "obs_schema_version": OBS_SCHEMA_VERSION,
         "mission_planning_mode": MISSION_PLANNING_MODE,
         "physics_version": PHYSICS_VERSION,
@@ -52,6 +87,54 @@ def current_metadata(
         },
     }
 
+    if model_arch == FUSION_MODEL_ARCH:
+        base.update(
+            {
+                "fused_dim": FUSION_DIM,
+                "actor_input_dim": FUSION_ACTOR_INPUT_DIM,
+                "critic_input_dim": FUSION_CRITIC_INPUT_DIM,
+                "meta_adapter_config": {
+                    "state_dim": STATE_DIM,
+                    "hidden_dim": META_ADAPTER_HIDDEN_DIM,
+                    "out_dim": META_ADAPTER_OUT_DIM,
+                    "scale_range": [0.5, 1.5],
+                },
+                "gnn_config": {
+                    "in_dim": STATE_DIM,
+                    "hidden_dim": GNN_HIDDEN_DIM,
+                    "out_dim": GNN_OUT_DIM,
+                    "k": GNN_TOP_K,
+                    "num_layers": GNN_NUM_LAYERS,
+                    "edge_dim": GNN_EDGE_DIM,
+                },
+                "transformer_config": {
+                    "in_dim": STATE_DIM,
+                    "model_dim": TRANSFORMER_MODEL_DIM,
+                    "num_heads": TRANSFORMER_NUM_HEADS,
+                    "num_layers": TRANSFORMER_NUM_LAYERS,
+                    "ff_dim": TRANSFORMER_FF_DIM,
+                    "dropout": TRANSFORMER_DROPOUT,
+                    "out_dim": TRANSFORMER_OUT_DIM,
+                },
+                "actor_config": {"in_dim": FUSION_ACTOR_INPUT_DIM, "action_dim": ACTION_DIM},
+                "critic_config": {"in_dim": FUSION_CRITIC_INPUT_DIM, "action_dim": ACTION_DIM},
+                "training_config": {
+                    "lr_actor": LR_ACTOR,
+                    "lr_critic": LR_CRITIC,
+                    "lr_alpha": LR_ALPHA,
+                    "gamma": GAMMA,
+                    "tau": TAU,
+                    "batch_size": BATCH,
+                    "buffer_size": BUFFER_SIZE,
+                    "warmup_steps": WARMUP_STEPS,
+                    "target_entropy": TARGET_ENTROPY,
+                    "reward_scale": REWARD_SCALE,
+                },
+            }
+        )
+
+    return base
+
 
 def save_checkpoints(
     checkpoint_dir: str,
@@ -59,12 +142,19 @@ def save_checkpoints(
     critic=None,
     training_seed: int | None = None,
     training_episodes: int | None = None,
+    encoder=None,
+    model_arch: str = MODEL_ARCH,
 ) -> str:
-    """Save Actor (and optional Critic) state dicts plus metadata.json."""
+    """Save Actor, optional Critic, optional FusionEncoder, plus metadata.json."""
+    if model_arch == FUSION_MODEL_ARCH and encoder is None:
+        raise ValueError("Saving a 'fusion_sac_v1' checkpoint requires an encoder module.")
+
     os.makedirs(checkpoint_dir, exist_ok=True)
     torch.save(actor.state_dict(), os.path.join(checkpoint_dir, CHECKPOINT_FILES["actor"]))
     if critic is not None:
         torch.save(critic.state_dict(), os.path.join(checkpoint_dir, CHECKPOINT_FILES["critic"]))
+    if encoder is not None:
+        torch.save(encoder.state_dict(), os.path.join(checkpoint_dir, CHECKPOINT_FILES["encoder"]))
 
     meta_path = os.path.join(checkpoint_dir, METADATA_FILENAME)
     with open(meta_path, "w", encoding="utf-8") as f:
@@ -72,6 +162,7 @@ def save_checkpoints(
             current_metadata(
                 training_seed=training_seed,
                 training_episodes=training_episodes,
+                model_arch=model_arch,
             ),
             f,
             indent=2,
@@ -79,7 +170,13 @@ def save_checkpoints(
     return checkpoint_dir
 
 
-def _validate_metadata(checkpoint_dir: str, allow_legacy_physics: bool = False) -> dict:
+def read_checkpoint_metadata(checkpoint_dir: str) -> dict:
+    """Read and return raw metadata.json from a checkpoint directory."""
+    if not os.path.isdir(checkpoint_dir):
+        raise FileNotFoundError(
+            f"Checkpoint directory '{checkpoint_dir}' not found. "
+            "Run `python main.py` to train and save checkpoints first."
+        )
     meta_path = os.path.join(checkpoint_dir, METADATA_FILENAME)
     if not os.path.exists(meta_path):
         raise ValueError(
@@ -88,25 +185,42 @@ def _validate_metadata(checkpoint_dir: str, allow_legacy_physics: bool = False) 
             "Please retrain with `python main.py`."
         )
     with open(meta_path, "r", encoding="utf-8") as f:
-        saved = json.load(f)
+        return json.load(f)
 
-    expected = current_metadata()
+
+def _validate_metadata(
+    checkpoint_dir: str,
+    allow_legacy_physics: bool = False,
+    expected_model_arch: str | None = MODEL_ARCH,
+) -> dict:
+    saved = read_checkpoint_metadata(checkpoint_dir)
+    target_arch = expected_model_arch or saved.get("model_arch", MODEL_ARCH)
+    if target_arch not in SUPPORTED_MODEL_ARCHS:
+        raise ValueError(
+            f"Unsupported checkpoint model_arch '{target_arch}' in '{checkpoint_dir}'."
+        )
+
+    expected = current_metadata(model_arch=target_arch)
+    check_keys = [
+        "model_arch",
+        "num_drones",
+        "state_dim",
+        "action_dim",
+        "obs_schema_version",
+        "mission_planning_mode",
+    ]
+    if target_arch == FUSION_MODEL_ARCH:
+        check_keys.extend(["fused_dim", "actor_input_dim", "critic_input_dim"])
+
     mismatches = [
         f"{k}: saved={saved.get(k)} vs expected={expected[k]}"
-        for k in (
-            "model_arch",
-            "num_drones",
-            "state_dim",
-            "action_dim",
-            "obs_schema_version",
-            "mission_planning_mode",
-        )
+        for k in check_keys
         if saved.get(k) != expected[k]
     ]
     if mismatches:
         raise ValueError(
             f"Incompatible checkpoint in '{checkpoint_dir}' "
-            f"({', '.join(mismatches)}). Retrain with `python main.py`."
+            f"({', '.join(mismatches)}). Retrain with `python main.py --model-arch {target_arch}`."
         )
 
     saved_phys = saved.get("physics_version", "pre_collision_legacy")
@@ -125,19 +239,38 @@ def load_checkpoints(
     actor,
     critic=None,
     allow_legacy_physics: bool = False,
+    encoder=None,
+    expected_model_arch: str | None = MODEL_ARCH,
 ) -> dict:
-    """Validate metadata and load Actor (and optional Critic) checkpoints."""
+    """Validate metadata and load Actor (and optional Critic / FusionEncoder) checkpoints."""
     if not os.path.isdir(checkpoint_dir):
         raise FileNotFoundError(
             f"Checkpoint directory '{checkpoint_dir}' not found. "
             "Run `python main.py` to train and save checkpoints first."
         )
 
-    meta_info = _validate_metadata(checkpoint_dir, allow_legacy_physics=allow_legacy_physics)
+    meta_info = _validate_metadata(
+        checkpoint_dir,
+        allow_legacy_physics=allow_legacy_physics,
+        expected_model_arch=expected_model_arch,
+    )
+    saved_arch = meta_info["saved"].get("model_arch", MODEL_ARCH)
+    if saved_arch == FUSION_MODEL_ARCH and encoder is None:
+        raise ValueError(
+            f"Checkpoint in '{checkpoint_dir}' uses '{FUSION_MODEL_ARCH}', "
+            "which requires passing a FusionEncoder instance to load_checkpoints()."
+        )
+    if saved_arch == MODEL_ARCH and encoder is not None:
+        raise ValueError(
+            f"Checkpoint in '{checkpoint_dir}' uses '{MODEL_ARCH}' (20-D MLP), "
+            "which cannot be loaded with a FusionEncoder."
+        )
 
     targets = {"actor": actor}
     if critic is not None:
         targets["critic"] = critic
+    if encoder is not None:
+        targets["encoder"] = encoder
 
     loaded = {"is_legacy_physics": meta_info["is_legacy_physics"], "metadata": meta_info["saved"]}
     for key, net in targets.items():
@@ -165,6 +298,7 @@ def save_training_state(
     replay_buffer_items: list,
     training_seed: int | None = None,
     training_episodes: int | None = None,
+    model_arch: str = MODEL_ARCH,
 ) -> str:
     """Save full resumable training state (models, targets, optimizers, RNG, replay buffer)."""
     os.makedirs(latest_dir, exist_ok=True)
@@ -176,6 +310,7 @@ def save_training_state(
             current_metadata(
                 training_seed=training_seed,
                 training_episodes=training_episodes,
+                model_arch=model_arch,
             ),
             f,
             indent=2,
@@ -183,11 +318,19 @@ def save_training_state(
     return latest_dir
 
 
-def load_training_state(latest_dir: str, allow_legacy_physics: bool = False) -> tuple[dict, list, dict]:
+def load_training_state(
+    latest_dir: str,
+    allow_legacy_physics: bool = False,
+    expected_model_arch: str | None = MODEL_ARCH,
+) -> tuple[dict, list, dict]:
     """Validate metadata and load resumable training state + replay buffer."""
     if not os.path.isdir(latest_dir):
         raise FileNotFoundError(f"Resume checkpoint directory '{latest_dir}' not found.")
-    meta_info = _validate_metadata(latest_dir, allow_legacy_physics=allow_legacy_physics)
+    meta_info = _validate_metadata(
+        latest_dir,
+        allow_legacy_physics=allow_legacy_physics,
+        expected_model_arch=expected_model_arch,
+    )
     state_path = os.path.join(latest_dir, "training_state.pt")
     buf_path = os.path.join(latest_dir, "replay_buffer.pt")
     if not os.path.exists(state_path) or not os.path.exists(buf_path):

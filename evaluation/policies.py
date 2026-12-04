@@ -6,8 +6,15 @@ import torch
 
 from core.drone import DIST_SCALE
 from ml.marl.actor import SACActorNet
-from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints
-from utils.config import ACTION_DIM, STATE_DIM
+from ml.representation.fusion_encoder import FusionEncoder
+from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints, read_checkpoint_metadata
+from utils.config import (
+    ACTION_DIM,
+    FUSION_ACTOR_INPUT_DIM,
+    FUSION_MODEL_ARCH,
+    MODEL_ARCH,
+    STATE_DIM,
+)
 
 
 class ObsIdx:
@@ -123,12 +130,28 @@ class SACPolicy:
         checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
         allow_legacy_physics: bool = False,
     ):
-        self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
-        info = load_checkpoints(
-            checkpoint_dir,
-            actor=self.actor,
-            allow_legacy_physics=allow_legacy_physics,
-        )
+        saved_meta = read_checkpoint_metadata(checkpoint_dir)
+        self.model_arch = saved_meta.get("model_arch", MODEL_ARCH)
+        if self.model_arch == FUSION_MODEL_ARCH:
+            self.encoder = FusionEncoder()
+            self.actor = SACActorNet(FUSION_ACTOR_INPUT_DIM, ACTION_DIM)
+            info = load_checkpoints(
+                checkpoint_dir,
+                actor=self.actor,
+                encoder=self.encoder,
+                allow_legacy_physics=allow_legacy_physics,
+                expected_model_arch=FUSION_MODEL_ARCH,
+            )
+            self.encoder.eval()
+        else:
+            self.encoder = None
+            self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
+            info = load_checkpoints(
+                checkpoint_dir,
+                actor=self.actor,
+                allow_legacy_physics=allow_legacy_physics,
+                expected_model_arch=MODEL_ARCH,
+            )
         self.metadata = info["metadata"]
         self.is_legacy_physics = info["is_legacy_physics"]
         self.actor.eval()
@@ -139,7 +162,12 @@ class SACPolicy:
     def act(self, states: np.ndarray) -> np.ndarray:
         with torch.inference_mode():
             s_t = torch.from_numpy(np.asarray(states, dtype=np.float32))
-            actions = self.actor.deterministic(s_t).cpu().numpy().astype(np.float32)
+            if self.encoder is not None:
+                alive_mask = s_t[:, ObsIdx.ALIVE] > 0.5
+                features = self.encoder(s_t, alive_mask)
+            else:
+                features = s_t
+            actions = self.actor.deterministic(features).cpu().numpy().astype(np.float32)
         alive = states[:, ObsIdx.ALIVE] > 0.5
         actions[~alive] = 0.0
         return np.clip(actions, -1.0, 1.0)
