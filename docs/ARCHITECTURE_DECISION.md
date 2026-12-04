@@ -35,9 +35,7 @@ At this checkpoint, **`mlp_sac_v1` remains the verified default architecture** b
 
 ---
 
-## 4. Resumable Stage B Command (Next Step)
-Run the deferred 500-episode × 3-seed matrix (`42, 43, 44`) and final held-out evaluation (`2000..2099`) using:
-```powershell
-.\.venv\Scripts\python.exe -u scripts/run_experiments.py --stage full
-```
-Once complete, re-evaluate Outcome A (`fusion_sac_v1`), Outcome B (e.g., `gnn_sac_v1` or `meta_sac_v1`), or Outcome C (`mlp_sac_v1`) using the 3-seed held-out results in `reports/experiments/full/benchmark_report.md`.
+## 4. Data-Leakage Audit & Simplification (Prompt 7)
+- **Leakage Issue Fixed:** In Prompt 6, `scripts/run_experiments.py --stage full` mistakenly passed `list(range(2000, 2100))` as `val_seeds` instead of `500..549`. Because the 6.5-hour Stage B run was never executed, **no held-out results were contaminated**.
+- **Production Simplification:** In Prompt 7, experimental representation code (`ml/meta/`, `ml/gnn/`, `ml/transformer/`, `ml/representation/`, `evaluation/registry.py`, `evaluation/ablation.py`, `evaluate_ablation.py`, `scripts/run_experiments.py`) and obsolete root `.pth` binaries were retired from the shipping codebase (while preserved in Git history at `7b6c73e`), leaving `mlp_sac_v1` as the clean, single-path production system.
+- **Strict Seed Separation:** `VAL_SEEDS = [500, 501, 502, 503, 504]` (in `utils/config.py`) is strictly disjoint from held-out test scenarios (`2000..2099` in `evaluate.py`).

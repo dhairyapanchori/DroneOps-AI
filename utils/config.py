@@ -5,18 +5,6 @@ NUM_DRONES = 6
 STATE_DIM  = 20
 ACTION_DIM = 2
 MODEL_ARCH = "mlp_sac_v1"
-META_MODEL_ARCH = "meta_sac_v1"
-GNN_MODEL_ARCH = "gnn_sac_v1"
-TRANSFORMER_MODEL_ARCH = "transformer_sac_v1"
-FUSION_MODEL_ARCH = "fusion_sac_v1"
-LEARNED_MODEL_ARCHS = (
-    MODEL_ARCH,
-    META_MODEL_ARCH,
-    GNN_MODEL_ARCH,
-    TRANSFORMER_MODEL_ARCH,
-    FUSION_MODEL_ARCH,
-)
-SUPPORTED_MODEL_ARCHS = LEARNED_MODEL_ARCHS
 OBS_SCHEMA_VERSION    = "goal_conditioned_v1"
 MISSION_PLANNING_MODE = "goal_conditioned_task_engine"
 
@@ -71,28 +59,3 @@ VAL_SEEDS  = [500, 501, 502, 503, 504]
 
 # ── Demo mode ─────────────────────────────────────────────────────────
 DEMO_FAST_CURRICULUM = False
-
-# ── Representation fusion architecture (Prompt 2) ─────────────────────
-META_ADAPTER_HIDDEN_DIM = 64
-META_ADAPTER_OUT_DIM = STATE_DIM  # 20
-
-GNN_HIDDEN_DIM = 64
-GNN_OUT_DIM = 64
-GNN_TOP_K = 3
-GNN_NUM_LAYERS = 2
-GNN_EDGE_DIM = 3
-
-TRANSFORMER_MODEL_DIM = 64
-TRANSFORMER_NUM_HEADS = 4
-TRANSFORMER_NUM_LAYERS = 2
-TRANSFORMER_FF_DIM = 128
-TRANSFORMER_DROPOUT = 0.0
-TRANSFORMER_OUT_DIM = 64
-
-FUSION_DIM = META_ADAPTER_OUT_DIM + GNN_OUT_DIM + TRANSFORMER_OUT_DIM  # 148
-FUSION_ACTOR_INPUT_DIM = FUSION_DIM                                     # 148
-FUSION_CRITIC_INPUT_DIM = FUSION_DIM + ACTION_DIM                       # 150
-
-META_SAC_DIM = META_ADAPTER_OUT_DIM                                     # 20
-GNN_SAC_DIM = STATE_DIM + GNN_OUT_DIM                                   # 84
-TRANSFORMER_SAC_DIM = STATE_DIM + TRANSFORMER_OUT_DIM                   # 84

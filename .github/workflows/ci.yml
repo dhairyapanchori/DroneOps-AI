@@ -33,12 +33,12 @@ jobs:
           pip install -r requirements.txt pytest ruff
 
       - name: Bytecode compilation check
-        run: python -m compileall -q core env ml training utils metrics visualization evaluation scripts tests
+        run: python -m compileall -q core env ml training utils metrics visualization evaluation tests
 
       - name: Lint check (Ruff)
-        run: ruff check --select E,F --ignore E501,F403,F405,E402,E701,E741 core env evaluation metrics ml training utils tests scripts evaluate.py main.py
+        run: ruff check --select E,F --ignore E501,F403,F405,E402,E701,E741 core env evaluation metrics ml training utils tests evaluate.py main.py run_dashboard.py
 
-      - name: Run full automated test suite (baseline, representation, fusion-SAC, reliability)
+      - name: Run automated test suite
         env:
           QT_QPA_PLATFORM: offscreen
           MPLBACKEND: Agg

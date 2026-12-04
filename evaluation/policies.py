@@ -1,17 +1,13 @@
-"""Benchmark policies: Random, Heuristic, and Trained SAC."""
+"""Benchmark policies: Random, Heuristic, and Trained MLP-SAC."""
 
 from dataclasses import dataclass
 import numpy as np
 import torch
 
 from core.drone import DIST_SCALE
-from evaluation.registry import build_encoder, get_policy_spec
 from ml.marl.actor import SACActorNet
-from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints, read_checkpoint_metadata
-from utils.config import (
-    ACTION_DIM,
-    MODEL_ARCH,
-)
+from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints
+from utils.config import ACTION_DIM, NUM_DRONES, STATE_DIM
 
 
 class ObsIdx:
@@ -35,21 +31,20 @@ class ObsIdx:
 
 @dataclass
 class HeuristicConfig:
-    """Tunable gains for the goal-conditioned rule-based HeuristicPolicy."""
-    w_target: float = 1.1
-    w_obstacle: float = 2.0
-    w_neighbor: float = 1.8
-    w_damping: float = 0.60
-    obstacle_trigger_dist: float = 4.2
-    neighbor_trigger_dist: float = 3.0
+    w_target: float = 1.0
+    w_obstacle: float = 1.4
+    w_neighbor: float = 1.1
+    w_damping: float = 0.25
+    obs_trigger_dist: float = 4.0
+    nbr_trigger_dist: float = 2.0
 
 
 class RandomPolicy:
-    """Uniform random continuous baseline in [-1, 1]^ACTION_DIM."""
+    """Uniform random continuous acceleration baseline within [-1, 1]^2."""
 
     name = "Random"
 
-    def __init__(self, seed: int = 0):
+    def __init__(self, seed: int | None = None):
         self.rng = np.random.default_rng(seed)
 
     def reset(self, seed: int | None = None):
@@ -57,19 +52,14 @@ class RandomPolicy:
             self.rng = np.random.default_rng(seed)
 
     def act(self, states: np.ndarray) -> np.ndarray:
-        actions = self.rng.uniform(-1.0, 1.0, (states.shape[0], ACTION_DIM)).astype(np.float32)
+        actions = self.rng.uniform(-1.0, 1.0, size=(NUM_DRONES, ACTION_DIM)).astype(np.float32)
         alive = states[:, ObsIdx.ALIVE] > 0.5
         actions[~alive] = 0.0
         return actions
 
 
 class HeuristicPolicy:
-    """Rule-based baseline using local drone observations only.
-
-    Computes:
-        desired = w_target * tgt_dir - w_obstacle * obs_repulsion
-                  - w_neighbor * nbr_repulsion - w_damping * vel
-    """
+    """Goal-conditioned potential-field heuristic using 20-dim local observations."""
 
     name = "Heuristic"
 
@@ -80,27 +70,24 @@ class HeuristicPolicy:
         pass
 
     def act(self, states: np.ndarray) -> np.ndarray:
-        n_drones = states.shape[0]
-        actions = np.zeros((n_drones, ACTION_DIM), dtype=np.float32)
-
-        for i in range(n_drones):
-            obs = states[i]
-            if obs[ObsIdx.ALIVE] < 0.5:
+        n = states.shape[0]
+        actions = np.zeros((n, ACTION_DIM), dtype=np.float32)
+        for i in range(n):
+            if states[i, ObsIdx.ALIVE] <= 0.5:
                 continue
 
-            tgt_dir      = obs[ObsIdx.ASSIGNED_TGT_DIR]
-            assign_valid = obs[ObsIdx.ASSIGNMENT_VALID] > 0.5
-            obs_dir      = obs[ObsIdx.OBS_DIR]
-            nbr_dir      = obs[ObsIdx.NEAREST_N_DIR]
-            vel          = obs[ObsIdx.VEL]
+            vel = states[i, ObsIdx.VEL]
+            tgt_valid = states[i, ObsIdx.ASSIGNMENT_VALID] > 0.5
+            tgt_dir = states[i, ObsIdx.ASSIGNED_TGT_DIR]
+            tgt_term = self.cfg.w_target * tgt_dir if tgt_valid else np.zeros(2, dtype=np.float32)
 
-            obs_dist_world = float(obs[ObsIdx.NEAREST_OBS_DIST]) * DIST_SCALE
-            nbr_dist_world = float(obs[ObsIdx.NEIGHBOR_DISTS][0]) * DIST_SCALE
+            obs_dist = float(states[i, ObsIdx.NEAREST_OBS_DIST]) * DIST_SCALE
+            obs_dir = states[i, ObsIdx.OBS_DIR]
+            obs_w = max(0.0, (self.cfg.obs_trigger_dist - obs_dist) / self.cfg.obs_trigger_dist)
 
-            obs_w = max(0.0, 1.0 - obs_dist_world / self.cfg.obstacle_trigger_dist)
-            nbr_w = max(0.0, 1.0 - nbr_dist_world / self.cfg.neighbor_trigger_dist)
-
-            tgt_term = (self.cfg.w_target * tgt_dir) if assign_valid else np.zeros(2, dtype=np.float32)
+            nbr_dist = float(states[i, ObsIdx.NEIGHBOR_DISTS][0]) * DIST_SCALE
+            nbr_dir = states[i, ObsIdx.NEAREST_N_DIR]
+            nbr_w = max(0.0, (self.cfg.nbr_trigger_dist - nbr_dist) / self.cfg.nbr_trigger_dist)
 
             desired = (
                 tgt_term
@@ -118,7 +105,7 @@ class HeuristicPolicy:
 
 
 class SACPolicy:
-    """Deterministic evaluation wrapper for a trained SAC + representation checkpoint."""
+    """Deterministic evaluation wrapper for a trained MLP-SAC checkpoint."""
 
     name = "SAC"
 
@@ -126,27 +113,13 @@ class SACPolicy:
         self,
         checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
         allow_legacy_physics: bool = False,
-        expected_model_arch: str | None = None,
     ):
-        saved_meta = read_checkpoint_metadata(checkpoint_dir)
-        self.model_arch = saved_meta.get("model_arch", MODEL_ARCH)
-        if expected_model_arch is not None and self.model_arch != expected_model_arch:
-            raise ValueError(
-                f"Expected checkpoint architecture '{expected_model_arch}', "
-                f"but '{checkpoint_dir}' contains '{self.model_arch}'."
-            )
-        spec = get_policy_spec(self.model_arch)
-        self.encoder = build_encoder(self.model_arch)
-        self.actor = SACActorNet(spec.actor_input_dim, ACTION_DIM)
+        self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
         info = load_checkpoints(
             checkpoint_dir,
             actor=self.actor,
-            encoder=self.encoder,
             allow_legacy_physics=allow_legacy_physics,
-            expected_model_arch=self.model_arch,
         )
-        if self.encoder is not None:
-            self.encoder.eval()
         self.metadata = info["metadata"]
         self.is_legacy_physics = info["is_legacy_physics"]
         self.actor.eval()
@@ -157,12 +130,7 @@ class SACPolicy:
     def act(self, states: np.ndarray) -> np.ndarray:
         with torch.inference_mode():
             s_t = torch.from_numpy(np.asarray(states, dtype=np.float32))
-            if self.encoder is not None:
-                alive_mask = s_t[:, ObsIdx.ALIVE] > 0.5
-                features = self.encoder(s_t, alive_mask)
-            else:
-                features = s_t
-            actions = self.actor.deterministic(features).cpu().numpy().astype(np.float32)
+            actions = self.actor.deterministic(s_t).cpu().numpy().astype(np.float32)
         alive = states[:, ObsIdx.ALIVE] > 0.5
         actions[~alive] = 0.0
         return np.clip(actions, -1.0, 1.0)

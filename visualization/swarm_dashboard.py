@@ -92,10 +92,8 @@ class SwarmDashboard:
     """DroneOps AI Mission Control Center.
 
     Args:
-        actor_path : Path to saved actor checkpoint.
-        gnn_path   : Path to saved GNN checkpoint.
-        trans_path : Path to saved Transformer checkpoint.
-        meta_path  : Path to saved MetaAdapter checkpoint.
+        checkpoint_dir : Directory containing validated MLP-SAC checkpoints.
+        allow_untrained : If True, falls back to random initialization if missing.
     """
 
     def __init__(
@@ -167,7 +165,7 @@ class SwarmDashboard:
         self._setup_energy()
 
         plt.suptitle(
-            "DroneOps AI - Mission Control Center - SAC + GNN + Transformer + Meta-Adapter + Evolution",
+            "DroneOps AI - Mission Control Center - Shared MLP-SAC + Mission Planner",
             color=C["accent"], fontsize=9, fontweight="bold",
             y=0.98,
         )
