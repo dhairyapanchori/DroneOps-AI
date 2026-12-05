@@ -8,18 +8,26 @@ import torch
 from utils.config import (
     ACTION_DIM,
     ALLOCATOR_MODE_GREEDY,
+    COLLISION_AWARE_MODEL_ARCH,
+    COLLISION_AWARE_STATE_DIM,
+    CPA_HORIZON,
+    CPA_RISK_WEIGHT,
+    CPA_WARNING_DIST,
     DRONE_RADIUS,
     MAX_EPISODES,
     MAX_STEPS,
     MISSION_PLANNING_MODE,
     MODEL_ARCH,
     NUM_DRONES,
+    OBS_SCHEMA_COLLISION_V2,
     OBS_SCHEMA_VERSION,
     OBSTACLE_BODY_RADIUS,
     OBSTACLE_RADIUS,
+    OBS_CPA_RISK_WEIGHT,
     PHYSICS_VERSION,
     REWARD_MODE_BASELINE,
     STATE_DIM,
+    SUPPORTED_MODEL_ARCHS,
 )
 
 DEFAULT_CHECKPOINT_DIR = "checkpoints"
@@ -38,12 +46,18 @@ def current_metadata(
     allocator_mode: str = ALLOCATOR_MODE_GREEDY,
     stagnation_reassign: bool = False,
     unassigned_standby: bool = False,
+    model_arch: str = MODEL_ARCH,
+    cpa_risk_weight: float = 0.0,
+    obs_cpa_risk_weight: float = 0.0,
 ) -> dict:
     """Return architecture, physics, reward/allocator, and provenance metadata."""
-    return {
-        "version": 4,
-        "model_arch": MODEL_ARCH,
-        "obs_schema_version": OBS_SCHEMA_VERSION,
+    if model_arch not in SUPPORTED_MODEL_ARCHS:
+        raise ValueError(f"Unsupported model_arch '{model_arch}'. Expected {SUPPORTED_MODEL_ARCHS}.")
+    is_col_aware = model_arch == COLLISION_AWARE_MODEL_ARCH
+    meta = {
+        "version": 5 if is_col_aware else 4,
+        "model_arch": model_arch,
+        "obs_schema_version": OBS_SCHEMA_COLLISION_V2 if is_col_aware else OBS_SCHEMA_VERSION,
         "mission_planning_mode": MISSION_PLANNING_MODE,
         "physics_version": PHYSICS_VERSION,
         "reward_mode": reward_mode,
@@ -51,7 +65,7 @@ def current_metadata(
         "stagnation_reassign": bool(stagnation_reassign),
         "unassigned_standby": bool(unassigned_standby),
         "num_drones": NUM_DRONES,
-        "state_dim": STATE_DIM,
+        "state_dim": COLLISION_AWARE_STATE_DIM if is_col_aware else STATE_DIM,
         "action_dim": ACTION_DIM,
         "training_seed": training_seed,
         "training_episodes": training_episodes if training_episodes is not None else MAX_EPISODES,
@@ -62,6 +76,14 @@ def current_metadata(
             "obstacle_body_radius": OBSTACLE_BODY_RADIUS,
         },
     }
+    if is_col_aware:
+        meta["collision_risk_config"] = {
+            "cpa_horizon": CPA_HORIZON,
+            "cpa_warning_dist": CPA_WARNING_DIST,
+            "cpa_risk_weight": float(cpa_risk_weight if cpa_risk_weight else CPA_RISK_WEIGHT),
+            "obs_cpa_risk_weight": float(obs_cpa_risk_weight if obs_cpa_risk_weight else OBS_CPA_RISK_WEIGHT),
+        }
+    return meta
 
 
 def _atomic_torch_save(obj, target_path: str) -> None:
@@ -105,6 +127,9 @@ def save_checkpoints(
     allocator_mode: str = ALLOCATOR_MODE_GREEDY,
     stagnation_reassign: bool = False,
     unassigned_standby: bool = False,
+    model_arch: str = MODEL_ARCH,
+    cpa_risk_weight: float = 0.0,
+    obs_cpa_risk_weight: float = 0.0,
 ) -> str:
     """Save Actor (and optional Critic) state dicts plus metadata.json atomically."""
     os.makedirs(checkpoint_dir, exist_ok=True)
@@ -124,6 +149,9 @@ def save_checkpoints(
             allocator_mode=allocator_mode,
             stagnation_reassign=stagnation_reassign,
             unassigned_standby=unassigned_standby,
+            model_arch=model_arch,
+            cpa_risk_weight=cpa_risk_weight,
+            obs_cpa_risk_weight=obs_cpa_risk_weight,
         ),
         os.path.join(checkpoint_dir, METADATA_FILENAME),
     )
@@ -154,9 +182,14 @@ def read_checkpoint_metadata(checkpoint_dir: str) -> dict:
     return data
 
 
-def _validate_metadata(checkpoint_dir: str, allow_legacy_physics: bool = False) -> dict:
+def _validate_metadata(
+    checkpoint_dir: str,
+    allow_legacy_physics: bool = False,
+    expected_model_arch: str | None = MODEL_ARCH,
+) -> dict:
     saved = read_checkpoint_metadata(checkpoint_dir)
-    expected = current_metadata()
+    target_arch = expected_model_arch or saved.get("model_arch", MODEL_ARCH)
+    expected = current_metadata(model_arch=target_arch)
     mismatches = [
         f"{k}: saved={saved.get(k)} vs expected={expected[k]}"
         for k in (
@@ -191,9 +224,14 @@ def load_checkpoints(
     actor,
     critic=None,
     allow_legacy_physics: bool = False,
+    expected_model_arch: str | None = MODEL_ARCH,
 ) -> dict:
     """Validate metadata and load Actor (and optional Critic) checkpoints."""
-    meta_info = _validate_metadata(checkpoint_dir, allow_legacy_physics=allow_legacy_physics)
+    meta_info = _validate_metadata(
+        checkpoint_dir,
+        allow_legacy_physics=allow_legacy_physics,
+        expected_model_arch=expected_model_arch,
+    )
 
     targets = {"actor": actor}
     if critic is not None:
@@ -232,6 +270,9 @@ def save_training_state(
     allocator_mode: str = ALLOCATOR_MODE_GREEDY,
     stagnation_reassign: bool = False,
     unassigned_standby: bool = False,
+    model_arch: str = MODEL_ARCH,
+    cpa_risk_weight: float = 0.0,
+    obs_cpa_risk_weight: float = 0.0,
 ) -> str:
     """Save full resumable training state atomically (models, targets, optimizers, RNG, replay buffer)."""
     os.makedirs(latest_dir, exist_ok=True)
@@ -245,6 +286,9 @@ def save_training_state(
             allocator_mode=allocator_mode,
             stagnation_reassign=stagnation_reassign,
             unassigned_standby=unassigned_standby,
+            model_arch=model_arch,
+            cpa_risk_weight=cpa_risk_weight,
+            obs_cpa_risk_weight=obs_cpa_risk_weight,
         ),
         os.path.join(latest_dir, METADATA_FILENAME),
     )
@@ -254,11 +298,16 @@ def save_training_state(
 def load_training_state(
     latest_dir: str,
     allow_legacy_physics: bool = False,
+    expected_model_arch: str | None = MODEL_ARCH,
 ) -> tuple[dict, list, dict]:
     """Validate metadata and load resumable training state + replay buffer."""
     if not os.path.isdir(latest_dir):
         raise FileNotFoundError(f"Resume checkpoint directory '{latest_dir}' not found.")
-    meta_info = _validate_metadata(latest_dir, allow_legacy_physics=allow_legacy_physics)
+    meta_info = _validate_metadata(
+        latest_dir,
+        allow_legacy_physics=allow_legacy_physics,
+        expected_model_arch=expected_model_arch,
+    )
     state_path = os.path.join(latest_dir, "training_state.pt")
     buf_path = os.path.join(latest_dir, "replay_buffer.pt")
     if not os.path.exists(state_path) or not os.path.exists(buf_path):

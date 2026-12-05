@@ -194,3 +194,14 @@ Every number and behavior in this handbook matches the executable codebase and v
 83. **How does CI prevent regressions on Windows & Linux?** Headless Qt (`offscreen`), `Agg` Matplotlib, `compileall`, `ruff`, and `pytest` across Python `3.11` & `3.13`.
 84. **Why keep binary checkpoints out of Git?** `.gitignore` excludes `checkpoints/`, `reports/`, `*.pth`, `*.pt` so repo stays lightweight and reproducible via `.\scripts\train_final.ps1`.
 85. **How would you deploy this policy to a real drone?** Export `SACActorNet` (`104,580` params, `0.163 ms` CPU inference), wrap with a real-time safety filter (CBF), and replace 2D kinematics with 3D state estimation.
+
+---
+
+## Section 6 — 7 Collision-Aware Navigation Questions (`mlp_sac_collision_aware_v2`)
+86. **What is relative velocity?** `nearest_neighbor_vel - own_vel` (normalized by `VEL_SCALE=3.0`), appended at indices `20..21` in `goal_conditioned_collision_v2`.
+87. **How do you predict a possible collision?** Constant-velocity Closest Point of Approach (`compute_cpa` in `env/swarm_env.py`) over a `2.0`-step horizon.
+88. **What is closest point of approach (CPA)?** The minimum predicted separation `d_cpa = ||r + t_cpa * v||` occurring at `t_cpa = clamp(-dot(r, v) / (dot(v, v) + eps), 0, horizon)`.
+89. **Why is distance alone not enough?** A nearby neighbor moving *away* is safe, whereas a neighbor at the same distance moving *toward* you will collide unless you steer early.
+90. **How do you train an agent to avoid collisions?** Combine the 22-D relative velocity input with symmetric, bounded CPA risk penalties (`cpa_risk_weight=0.35`, `obs_cpa_risk_weight=0.25`) so the Critic/Actor learn early evasion.
+91. **What is the difference between reward shaping and a safety shield?** Reward shaping trains the Actor's own weights consistently across training and evaluation; a shield overrides actions post-hoc.
+92. **How do you preserve mission completion while improving safety?** Keep potential-based progress shaping, `OptimalOneToOneAllocator`, and cap CPA penalties (`0.8` drone, `0.6` obs) so safety never overwhelms target rewards (`83%` success, `2.77` collisions on `4000..4099`).

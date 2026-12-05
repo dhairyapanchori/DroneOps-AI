@@ -78,32 +78,35 @@ class Drone:
         """Apply one full control step (equivalent to step_substep with dt_frac=1.0)."""
         self.step_substep(action, dt_frac=1.0)
 
-    def state(self, neighbors, obstacles=None, targets=None, assigned_target=None):
-        """Build the 20-dim normalised goal-conditioned observation vector.
+    def state(self, neighbors, obstacles=None, targets=None, assigned_target=None, include_rel_vel: bool = False):
+        """Build the 20-dim (or 22-dim collision-aware) normalised goal-conditioned observation.
 
-        Layout: [pos(2), vel(2), energy(1), alive(1), neighbor dists(5),
-                 nearest neighbor dir(2), nearest obstacle dist(1),
-                 assigned target dist(1), assigned target dir(2),
-                 obstacle dir(2), assignment_valid(1)].
-        Dead drones observe all zeros (alive=0.0, assignment_valid=0.0).
-        Missing/dead neighbour distances are padded with 1.0 (max range).
-        Unassigned alive drones observe assigned_target_dist=1.0,
-        assigned_target_dir=[0, 0], assignment_valid=0.0.
+        20-dim layout: [pos(2), vel(2), energy(1), alive(1), neighbor dists(5),
+                        nearest neighbor dir(2), nearest obstacle dist(1),
+                        assigned target dist(1), assigned target dir(2),
+                        obstacle dir(2), assignment_valid(1)].
+        22-dim layout (`include_rel_vel=True`): appends [rel_vx, rel_vy] of the
+        same nearest alive neighbour (`(nearest_vel - own_vel) / VEL_SCALE`), or
+        [0.0, 0.0] if no alive neighbours exist.
+        Dead drones observe all zeros.
         """
+        obs_dim = 22 if include_rel_vel else 20
         if not self.alive:
-            return np.zeros(20, dtype=np.float32)
+            return np.zeros(obs_dim, dtype=np.float32)
 
         alive_neighbors = [n for n in neighbors if n.alive]
         if alive_neighbors:
             n_pairs = sorted(
-                ((float(np.linalg.norm(self.pos - n.pos)), n.id, n.pos) for n in alive_neighbors),
+                ((float(np.linalg.norm(self.pos - n.pos)), n.id, n.pos, n.vel) for n in alive_neighbors),
                 key=lambda item: (item[0], item[1]),
             )
-            n_dist = [min(d / DIST_SCALE, 1.0) for d, _, _ in n_pairs[:5]]
+            n_dist = [min(d / DIST_SCALE, 1.0) for d, _, _, _ in n_pairs[:5]]
             nearest_n_dir = _unit_vec(n_pairs[0][2] - self.pos)
+            nearest_rel_vel = ((n_pairs[0][3] - self.vel) / VEL_SCALE).astype(np.float32)
         else:
             n_dist = []
             nearest_n_dir = np.zeros(2, dtype=np.float32)
+            nearest_rel_vel = np.zeros(2, dtype=np.float32)
 
         while len(n_dist) < 5:
             n_dist.append(1.0)
@@ -126,7 +129,7 @@ class Drone:
             tgt_dir  = np.zeros(2, dtype=np.float32)
             assign_valid = 0.0
 
-        return np.array([
+        base = [
             self.pos[0] / POS_SCALE,
             self.pos[1] / POS_SCALE,
             self.vel[0] / VEL_SCALE,
@@ -140,4 +143,7 @@ class Drone:
             *tgt_dir,
             *obs_dir,
             assign_valid,
-        ], dtype=np.float32)
+        ]
+        if include_rel_vel:
+            base.extend([float(nearest_rel_vel[0]), float(nearest_rel_vel[1])])
+        return np.array(base, dtype=np.float32)

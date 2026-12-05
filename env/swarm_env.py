@@ -45,6 +45,23 @@ ENERGY_PENALTY_WEIGHT = 0.05
 HOME_POS      = np.array([0.0, 0.0], dtype=np.float32)
 
 
+def compute_cpa(pos_a, vel_a, pos_b, vel_b, horizon: float = 2.0) -> tuple[float, float]:
+    """Constant-velocity Closest Point of Approach (CPA) approximation.
+
+    Returns ``(t_cpa, d_cpa)`` clamped to ``[0, horizon]``.
+    Note: constant-velocity CPA is a predictive approximation, not a formal
+    collision guarantee.
+    """
+    r = np.asarray(pos_b, dtype=np.float64) - np.asarray(pos_a, dtype=np.float64)
+    v = np.asarray(vel_b, dtype=np.float64) - np.asarray(vel_a, dtype=np.float64)
+    v_sq = float(np.dot(v, v))
+    if v_sq < 1e-8:
+        return 0.0, float(np.linalg.norm(r))
+    t_cpa = float(np.clip(-np.dot(r, v) / (v_sq + 1e-8), 0.0, float(horizon)))
+    d_cpa = float(np.linalg.norm(r + t_cpa * v))
+    return t_cpa, d_cpa
+
+
 class SwarmEnv:
     """Cooperative 2D swarm environment with curriculum-scaled difficulty.
 
@@ -63,6 +80,15 @@ class SwarmEnv:
         team_completion_bonus: float = TEAM_COMPLETION_BONUS,
         terminal_unfinished_penalty: float = TERMINAL_UNFINISHED_PENALTY,
         progress_shaping_weight: float = PROGRESS_SHAPING_WEIGHT,
+        include_rel_vel: bool = False,
+        cpa_risk_weight: float = 0.0,
+        cpa_warning_dist: float = CPA_WARNING_DIST,
+        cpa_horizon: float = CPA_HORIZON,
+        cpa_risk_max: float = CPA_RISK_MAX,
+        obs_cpa_risk_weight: float = 0.0,
+        obs_cpa_warning_dist: float = OBS_CPA_WARNING_DIST,
+        obs_cpa_horizon: float = OBS_CPA_HORIZON,
+        obs_cpa_risk_max: float = OBS_CPA_RISK_MAX,
     ):
         self.rng                    = np.random.default_rng(seed)
         self.reward_mode            = reward_mode
@@ -71,6 +97,15 @@ class SwarmEnv:
         self.team_completion_bonus  = float(team_completion_bonus)
         self.terminal_unfinished_penalty = float(terminal_unfinished_penalty)
         self.progress_shaping_weight = float(progress_shaping_weight)
+        self.include_rel_vel        = bool(include_rel_vel)
+        self.cpa_risk_weight        = float(cpa_risk_weight)
+        self.cpa_warning_dist       = float(cpa_warning_dist)
+        self.cpa_horizon            = float(cpa_horizon)
+        self.cpa_risk_max           = float(cpa_risk_max)
+        self.obs_cpa_risk_weight    = float(obs_cpa_risk_weight)
+        self.obs_cpa_warning_dist   = float(obs_cpa_warning_dist)
+        self.obs_cpa_horizon        = float(obs_cpa_horizon)
+        self.obs_cpa_risk_max       = float(obs_cpa_risk_max)
         self.drones                 = [Drone(i) for i in range(NUM_DRONES)]
         self.t                      = 0
         self.curriculum_ep          = 0   # set externally by trainer
@@ -82,6 +117,8 @@ class SwarmEnv:
         self.near_obstacle_steps    = 0
         self.obstacle_collisions    = 0
         self.drone_collisions       = 0
+        self.cpa_risk_events        = 0
+        self.obs_cpa_risk_events    = 0
         self.collision_penalties    = 0.0
         self.collision_affected_drones = set()
         self._active_obs_contacts   = set()
@@ -89,6 +126,8 @@ class SwarmEnv:
         self._step_collision_penalties = np.zeros(NUM_DRONES, dtype=np.float32)
         self._step_obs_penalties    = np.zeros(NUM_DRONES, dtype=np.float32)
         self._step_drone_penalties  = np.zeros(NUM_DRONES, dtype=np.float32)
+        self._step_drone_cpa_risks  = np.zeros(NUM_DRONES, dtype=np.float32)
+        self._step_obs_cpa_risks    = np.zeros(NUM_DRONES, dtype=np.float32)
         self._step_target_bonuses   = np.zeros(NUM_DRONES, dtype=np.float32)
         self._team_bonus_awarded    = False
         self.reward_components      = self._empty_reward_components()
@@ -125,6 +164,8 @@ class SwarmEnv:
             "obstacle_proximity": 0.0,
             "obstacle_collision": 0.0,
             "drone_collision": 0.0,
+            "predictive_drone_risk": 0.0,
+            "predictive_obs_risk": 0.0,
             "energy_usage": 0.0,
             "terminal_unfinished": 0.0,
         }
@@ -201,6 +242,8 @@ class SwarmEnv:
         self.near_obstacle_steps    = 0
         self.obstacle_collisions    = 0
         self.drone_collisions       = 0
+        self.cpa_risk_events        = 0
+        self.obs_cpa_risk_events    = 0
         self.collision_penalties    = 0.0
         self.collision_affected_drones = set()
         self._active_obs_contacts   = set()
@@ -208,6 +251,8 @@ class SwarmEnv:
         self._step_collision_penalties = np.zeros(NUM_DRONES, dtype=np.float32)
         self._step_obs_penalties    = np.zeros(NUM_DRONES, dtype=np.float32)
         self._step_drone_penalties  = np.zeros(NUM_DRONES, dtype=np.float32)
+        self._step_drone_cpa_risks  = np.zeros(NUM_DRONES, dtype=np.float32)
+        self._step_obs_cpa_risks    = np.zeros(NUM_DRONES, dtype=np.float32)
         self._step_target_bonuses   = np.zeros(NUM_DRONES, dtype=np.float32)
         self._team_bonus_awarded    = False
         self.reward_components      = self._empty_reward_components()
@@ -269,6 +314,7 @@ class SwarmEnv:
                 self.obstacles,
                 self.targets,
                 assigned_target=self._assigned_target_pos(d.id),
+                include_rel_vel=self.include_rel_vel,
             )
             for d in self.drones
         ])
@@ -358,12 +404,16 @@ class SwarmEnv:
         r -= obs_prox_pen
         self.reward_components["obstacle_proximity"] -= obs_prox_pen
 
-        # 3. Discrete collision penalty for new physical contacts this step
+        # 3. Discrete collision penalty + predictive CPA risk shaping
         obs_col_pen = float(self._step_obs_penalties[drone.id])
         drone_col_pen = float(self._step_drone_penalties[drone.id])
-        r -= (obs_col_pen + drone_col_pen)
+        drone_cpa_pen = float(self._step_drone_cpa_risks[drone.id])
+        obs_cpa_pen = float(self._step_obs_cpa_risks[drone.id])
+        r -= (obs_col_pen + drone_col_pen + drone_cpa_pen + obs_cpa_pen)
         self.reward_components["obstacle_collision"] -= obs_col_pen
         self.reward_components["drone_collision"] -= drone_col_pen
+        self.reward_components["predictive_drone_risk"] -= drone_cpa_pen
+        self.reward_components["predictive_obs_risk"] -= obs_cpa_pen
 
         # 4. Energy consumption penalty (discourages unnecessary thrashing)
         eng_pen = ENERGY_PENALTY_WEIGHT * step_energy_used
@@ -458,6 +508,45 @@ class SwarmEnv:
         self._active_obs_contacts = step_obs_contacts
         self._active_drone_contacts = step_drone_contacts
 
+    def _compute_predictive_risks(self):
+        """Compute bounded symmetric drone-drone and obstacle CPA risk penalties."""
+        self._step_drone_cpa_risks.fill(0.0)
+        self._step_obs_cpa_risks.fill(0.0)
+        alive = self.active_drones()
+
+        if self.cpa_risk_weight > 0.0 and len(alive) >= 2:
+            for idx_i in range(len(alive)):
+                for idx_j in range(idx_i + 1, len(alive)):
+                    di, dj = alive[idx_i], alive[idx_j]
+                    r = dj.pos - di.pos
+                    v = dj.vel - di.vel
+                    cur_dist = float(np.linalg.norm(r))
+                    closing = float(np.dot(r, v)) < 0.0
+                    if not closing and cur_dist >= (2.0 * DRONE_RADIUS + 0.2):
+                        continue
+                    _, d_cpa = compute_cpa(di.pos, di.vel, dj.pos, dj.vel, self.cpa_horizon)
+                    if d_cpa < self.cpa_warning_dist:
+                        sev = (self.cpa_warning_dist - d_cpa) / self.cpa_warning_dist
+                        risk = self.cpa_risk_weight * sev
+                        self._step_drone_cpa_risks[di.id] += risk
+                        self._step_drone_cpa_risks[dj.id] += risk
+                        self.cpa_risk_events += 1
+            np.clip(self._step_drone_cpa_risks, 0.0, self.cpa_risk_max, out=self._step_drone_cpa_risks)
+
+        if self.obs_cpa_risk_weight > 0.0 and len(self.obstacles) > 0:
+            zero_vel = np.zeros(2, dtype=np.float64)
+            for d in alive:
+                for obs in self.obstacles:
+                    r_to_obs = obs - d.pos
+                    if float(np.dot(r_to_obs, d.vel)) <= 0.0:
+                        continue
+                    _, d_cpa = compute_cpa(d.pos, d.vel, obs, zero_vel, self.obs_cpa_horizon)
+                    if d_cpa < self.obs_cpa_warning_dist:
+                        sev = (self.obs_cpa_warning_dist - d_cpa) / self.obs_cpa_warning_dist
+                        self._step_obs_cpa_risks[d.id] += self.obs_cpa_risk_weight * sev
+                        self.obs_cpa_risk_events += 1
+            np.clip(self._step_obs_cpa_risks, 0.0, self.obs_cpa_risk_max, out=self._step_obs_cpa_risks)
+
     def step(self, actions):
         """Advance one environment timestep using PHYSICS_SUBSTEPS substeps.
 
@@ -482,6 +571,7 @@ class SwarmEnv:
             self._resolve_collisions_substep(step_obs_contacts, step_drone_contacts)
 
         self._finalize_step_contacts(step_obs_contacts, step_drone_contacts)
+        self._compute_predictive_risks()
         self._process_target_completions()
 
         self.t += 1

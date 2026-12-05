@@ -6,8 +6,16 @@ import torch
 
 from core.drone import DIST_SCALE
 from ml.marl.actor import SACActorNet
-from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints
-from utils.config import ACTION_DIM, NUM_DRONES, STATE_DIM, UNASSIGNED_STANDBY_DAMPING
+from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints, read_checkpoint_metadata
+from utils.config import (
+    ACTION_DIM,
+    COLLISION_AWARE_MODEL_ARCH,
+    COLLISION_AWARE_STATE_DIM,
+    MODEL_ARCH,
+    NUM_DRONES,
+    STATE_DIM,
+    UNASSIGNED_STANDBY_DAMPING,
+)
 
 
 class ObsIdx:
@@ -114,12 +122,25 @@ class SACPolicy:
         checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
         allow_legacy_physics: bool = False,
         unassigned_standby: bool | None = None,
+        expected_model_arch: str | None = None,
     ):
-        self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
+        saved_meta = read_checkpoint_metadata(checkpoint_dir)
+        self.model_arch = saved_meta.get("model_arch", MODEL_ARCH)
+        if expected_model_arch is not None and self.model_arch != expected_model_arch:
+            raise ValueError(
+                f"Expected model_arch '{expected_model_arch}', got '{self.model_arch}' in '{checkpoint_dir}'."
+            )
+        self.state_dim = (
+            COLLISION_AWARE_STATE_DIM
+            if self.model_arch == COLLISION_AWARE_MODEL_ARCH
+            else STATE_DIM
+        )
+        self.actor = SACActorNet(self.state_dim, ACTION_DIM)
         info = load_checkpoints(
             checkpoint_dir,
             actor=self.actor,
             allow_legacy_physics=allow_legacy_physics,
+            expected_model_arch=self.model_arch,
         )
         self.metadata = info["metadata"]
         self.is_legacy_physics = info["is_legacy_physics"]

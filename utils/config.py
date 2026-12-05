@@ -3,9 +3,13 @@
 # ── Core dimensions ───────────────────────────────────────────────────
 NUM_DRONES = 6
 STATE_DIM  = 20
+COLLISION_AWARE_STATE_DIM = 22
 ACTION_DIM = 2
 MODEL_ARCH = "mlp_sac_v1"
+COLLISION_AWARE_MODEL_ARCH = "mlp_sac_collision_aware_v2"
+SUPPORTED_MODEL_ARCHS = (MODEL_ARCH, COLLISION_AWARE_MODEL_ARCH)
 OBS_SCHEMA_VERSION    = "goal_conditioned_v1"
+OBS_SCHEMA_COLLISION_V2 = "goal_conditioned_collision_v2"
 MISSION_PLANNING_MODE = "goal_conditioned_task_engine"
 
 # ── SAC hyperparameters ───────────────────────────────────────────────
@@ -74,3 +78,14 @@ STAGNATION_WINDOW = 20
 STAGNATION_MIN_PROGRESS = 0.5
 STAGNATION_COOLDOWN = 15
 UNASSIGNED_STANDBY_DAMPING = 0.5
+
+# ── Predictive collision-risk shaping (Phase 2) ───────────────────────
+CPA_HORIZON = 2.0
+CPA_WARNING_DIST = 1.6
+CPA_RISK_WEIGHT = 0.35
+CPA_RISK_MAX = 0.8
+
+OBS_CPA_HORIZON = 2.0
+OBS_CPA_WARNING_DIST = 2.0
+OBS_CPA_RISK_WEIGHT = 0.25
+OBS_CPA_RISK_MAX = 0.6

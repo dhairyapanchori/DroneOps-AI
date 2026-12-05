@@ -28,17 +28,23 @@ from utils.config import (
     ALLOCATOR_MODE_GREEDY,
     BATCH,
     BUFFER_SIZE,
+    COLLISION_AWARE_MODEL_ARCH,
+    COLLISION_AWARE_STATE_DIM,
+    CPA_RISK_WEIGHT,
     EVAL_EVERY,
     GAMMA,
     LR_ACTOR,
     LR_ALPHA,
     LR_CRITIC,
     MAX_EPISODES,
+    MODEL_ARCH,
     NUM_DRONES,
+    OBS_CPA_RISK_WEIGHT,
     REWARD_MODE_BASELINE,
     REWARD_SCALE,
     SAVE_EVERY,
     STATE_DIM,
+    SUPPORTED_MODEL_ARCHS,
     TARGET_ENTROPY,
     TAU,
     UNASSIGNED_STANDBY_DAMPING,
@@ -63,7 +69,26 @@ class Trainer:
         allocator_mode: str = ALLOCATOR_MODE_GREEDY,
         stagnation_reassign: bool = False,
         unassigned_standby: bool = False,
+        model_arch: str = MODEL_ARCH,
+        cpa_risk_weight: float | None = None,
+        obs_cpa_risk_weight: float | None = None,
     ):
+        if model_arch not in SUPPORTED_MODEL_ARCHS:
+            raise ValueError(f"Unsupported model_arch '{model_arch}'. Expected {SUPPORTED_MODEL_ARCHS}.")
+        self.model_arch = model_arch
+        self.include_rel_vel = (model_arch == COLLISION_AWARE_MODEL_ARCH)
+        self.state_dim = COLLISION_AWARE_STATE_DIM if self.include_rel_vel else STATE_DIM
+        self.cpa_risk_weight = (
+            float(CPA_RISK_WEIGHT if self.include_rel_vel else 0.0)
+            if cpa_risk_weight is None
+            else float(cpa_risk_weight)
+        )
+        self.obs_cpa_risk_weight = (
+            float(OBS_CPA_RISK_WEIGHT if self.include_rel_vel else 0.0)
+            if obs_cpa_risk_weight is None
+            else float(obs_cpa_risk_weight)
+        )
+
         self.seed = seed
         self.max_episodes = max_episodes if max_episodes is not None else MAX_EPISODES
         self.checkpoint_dir = checkpoint_dir
@@ -81,11 +106,14 @@ class Trainer:
             reward_mode=self.reward_mode,
             allocator_mode=self.allocator_mode,
             stagnation_reassign=self.stagnation_reassign,
+            include_rel_vel=self.include_rel_vel,
+            cpa_risk_weight=self.cpa_risk_weight,
+            obs_cpa_risk_weight=self.obs_cpa_risk_weight,
         )
         self.planner = self.env.planner
 
-        self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
-        self.critic = SACCriticNet(STATE_DIM, ACTION_DIM)
+        self.actor = SACActorNet(self.state_dim, ACTION_DIM)
+        self.critic = SACCriticNet(self.state_dim, ACTION_DIM)
         self.critic_target = copy.deepcopy(self.critic)
         for p in self.critic_target.parameters():
             p.requires_grad = False
@@ -187,6 +215,9 @@ class Trainer:
             reward_mode=self.reward_mode,
             allocator_mode=self.allocator_mode,
             stagnation_reassign=self.stagnation_reassign,
+            include_rel_vel=self.include_rel_vel,
+            cpa_risk_weight=self.cpa_risk_weight,
+            obs_cpa_risk_weight=self.obs_cpa_risk_weight,
         )
         val_env.curriculum_ep = 225
         succs, covs, cols, rews, engs = [], [], [], [], []
@@ -268,12 +299,17 @@ class Trainer:
             allocator_mode=self.allocator_mode,
             stagnation_reassign=self.stagnation_reassign,
             unassigned_standby=self.unassigned_standby,
+            model_arch=self.model_arch,
+            cpa_risk_weight=self.cpa_risk_weight,
+            obs_cpa_risk_weight=self.obs_cpa_risk_weight,
         )
         return latest_dir
 
     def resume_from(self, latest_dir: str):
         """Restore full training state and replay buffer from `latest_dir`."""
-        state, buf_items, _ = load_training_state(latest_dir)
+        state, buf_items, _ = load_training_state(
+            latest_dir, expected_model_arch=self.model_arch
+        )
         self.start_ep = int(state["next_ep"])
         self.current_ep = self.start_ep
         self.total_steps = int(state["total_steps"])
@@ -445,6 +481,9 @@ class Trainer:
                         allocator_mode=self.allocator_mode,
                         stagnation_reassign=self.stagnation_reassign,
                         unassigned_standby=self.unassigned_standby,
+                        model_arch=self.model_arch,
+                        cpa_risk_weight=self.cpa_risk_weight,
+                        obs_cpa_risk_weight=self.obs_cpa_risk_weight,
                     )
                     print(
                         f"  [Validation] New best snapshot at ep {ep+1}: "
@@ -470,6 +509,9 @@ class Trainer:
             allocator_mode=self.allocator_mode,
             stagnation_reassign=self.stagnation_reassign,
             unassigned_standby=self.unassigned_standby,
+            model_arch=self.model_arch,
+            cpa_risk_weight=self.cpa_risk_weight,
+            obs_cpa_risk_weight=self.obs_cpa_risk_weight,
         )
         self._save_training_artifacts()
         print(f"Saved best checkpoints + metadata to '{ckpt_dir}/'")
