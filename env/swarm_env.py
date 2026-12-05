@@ -31,7 +31,9 @@ basic navigation before coordination and robustness pressures are added.
 
 import math
 import numpy as np
-from core.drone import Drone, _unit_vec
+from core.drone import DIST_SCALE, Drone, _unit_vec
+from ml.planner.allocation_engine import MultiCriteriaAllocator, OptimalOneToOneAllocator
+from ml.planner.coordination_engine import TaskCoordinationEngine
 from ml.planner.mission_planner import MissionPlanner
 from ml.planner.mission_state import MissionPhase
 from utils.config import *
@@ -52,8 +54,23 @@ class SwarmEnv:
     rate) is derived from `curriculum_ep`, set externally by the trainer.
     """
 
-    def __init__(self, seed=None):
+    def __init__(
+        self,
+        seed=None,
+        reward_mode: str = REWARD_MODE_BASELINE,
+        allocator_mode: str = ALLOCATOR_MODE_GREEDY,
+        stagnation_reassign: bool = False,
+        team_completion_bonus: float = TEAM_COMPLETION_BONUS,
+        terminal_unfinished_penalty: float = TERMINAL_UNFINISHED_PENALTY,
+        progress_shaping_weight: float = PROGRESS_SHAPING_WEIGHT,
+    ):
         self.rng                    = np.random.default_rng(seed)
+        self.reward_mode            = reward_mode
+        self.allocator_mode         = allocator_mode
+        self.stagnation_reassign    = bool(stagnation_reassign)
+        self.team_completion_bonus  = float(team_completion_bonus)
+        self.terminal_unfinished_penalty = float(terminal_unfinished_penalty)
+        self.progress_shaping_weight = float(progress_shaping_weight)
         self.drones                 = [Drone(i) for i in range(NUM_DRONES)]
         self.t                      = 0
         self.curriculum_ep          = 0   # set externally by trainer
@@ -70,13 +87,47 @@ class SwarmEnv:
         self._active_obs_contacts   = set()
         self._active_drone_contacts = set()
         self._step_collision_penalties = np.zeros(NUM_DRONES, dtype=np.float32)
+        self._step_obs_penalties    = np.zeros(NUM_DRONES, dtype=np.float32)
+        self._step_drone_penalties  = np.zeros(NUM_DRONES, dtype=np.float32)
         self._step_target_bonuses   = np.zeros(NUM_DRONES, dtype=np.float32)
+        self._team_bonus_awarded    = False
+        self.reward_components      = self._empty_reward_components()
         self.returned_ids           = set()
         self.mission_aborted        = False
         self.failed_ids             = set()
         self.terminated             = np.zeros(NUM_DRONES, dtype=bool)
         self.truncated              = False
-        self.planner                = MissionPlanner()
+        allocator = (
+            OptimalOneToOneAllocator(
+                w_dist=TASK_ALLOC_W_DIST,
+                w_batt=TASK_ALLOC_W_BATT,
+                w_load=TASK_ALLOC_W_LOAD,
+            )
+            if self.allocator_mode == ALLOCATOR_MODE_OPTIMAL
+            else MultiCriteriaAllocator(
+                w_dist=TASK_ALLOC_W_DIST,
+                w_batt=TASK_ALLOC_W_BATT,
+                w_load=TASK_ALLOC_W_LOAD,
+            )
+        )
+        engine = TaskCoordinationEngine(
+            allocator=allocator,
+            stagnation_reassign=self.stagnation_reassign,
+        )
+        self.planner                = MissionPlanner(task_engine=engine)
+
+    @staticmethod
+    def _empty_reward_components():
+        return {
+            "goal_progress": 0.0,
+            "target_completion": 0.0,
+            "team_completion": 0.0,
+            "obstacle_proximity": 0.0,
+            "obstacle_collision": 0.0,
+            "drone_collision": 0.0,
+            "energy_usage": 0.0,
+            "terminal_unfinished": 0.0,
+        }
 
     # ── Curriculum helpers ────────────────────────────────────────────
 
@@ -155,7 +206,11 @@ class SwarmEnv:
         self._active_obs_contacts   = set()
         self._active_drone_contacts = set()
         self._step_collision_penalties = np.zeros(NUM_DRONES, dtype=np.float32)
+        self._step_obs_penalties    = np.zeros(NUM_DRONES, dtype=np.float32)
+        self._step_drone_penalties  = np.zeros(NUM_DRONES, dtype=np.float32)
         self._step_target_bonuses   = np.zeros(NUM_DRONES, dtype=np.float32)
+        self._team_bonus_awarded    = False
+        self.reward_components      = self._empty_reward_components()
         self.returned_ids           = set()
         self.mission_aborted        = False
         self.failed_ids             = set()
@@ -245,41 +300,79 @@ class SwarmEnv:
                     self.duplicate_visits += 1
                     self.targets_reached.add(key)
 
-    def _reward(self, drone, step_energy_used: float = 0.0):
-        """Per-drone reward: objective completion + goal progress + return-home
-        progress + obstacle/collision penalties + energy usage penalty.
-
-        Clipped to [-3, 8] so downstream Q-values stay in a stable range.
-        """
+    def _reward(
+        self,
+        drone,
+        step_energy_used: float = 0.0,
+        pre_goal_pos=None,
+        pre_goal_dist: float | None = None,
+        team_bonus: float = 0.0,
+        terminal_penalty: float = 0.0,
+    ):
+        """Per-drone reward with component diagnostics, clipped to [-3, 8]."""
         if not drone.alive:
             return 0.0
-        r = float(self._step_target_bonuses[drone.id])
+        target_bonus = float(self._step_target_bonuses[drone.id])
+        r = target_bonus
+        self.reward_components["target_completion"] += target_bonus
 
-        # 1. Goal progress shaping (assigned target in SEARCH/RESCUE, home in RETURN)
-        if self.planner.state.phase is MissionPhase.RETURN:
-            dist_home = float(np.linalg.norm(drone.pos - HOME_POS))
-            r += 0.3 / (1.0 + dist_home)
-            if dist_home < HOME_RADIUS and drone.id not in self.returned_ids:
-                self.returned_ids.add(drone.id)
-                r += 1.0
+        # 1. Goal shaping (baseline proximity OR potential-based distance progress)
+        progress_term = 0.0
+        if self.reward_mode == REWARD_MODE_PROGRESS:
+            if pre_goal_pos is not None and pre_goal_dist is not None:
+                post_goal_dist = float(np.linalg.norm(drone.pos - pre_goal_pos))
+                phi_prev = -pre_goal_dist / DIST_SCALE
+                phi_next = -post_goal_dist / DIST_SCALE
+                progress_term = self.progress_shaping_weight * (GAMMA * phi_next - phi_prev)
+            if self.planner.state.phase is MissionPhase.RETURN:
+                dist_home = float(np.linalg.norm(drone.pos - HOME_POS))
+                if dist_home < HOME_RADIUS and drone.id not in self.returned_ids:
+                    self.returned_ids.add(drone.id)
+                    progress_term += 1.0
         else:
-            goal_pos = self._assigned_target_pos(drone.id)
-            if goal_pos is not None:
-                dist_goal = float(np.linalg.norm(drone.pos - goal_pos))
-                r += 0.3 / (1.0 + dist_goal)
+            if self.planner.state.phase is MissionPhase.RETURN:
+                dist_home = float(np.linalg.norm(drone.pos - HOME_POS))
+                progress_term += 0.3 / (1.0 + dist_home)
+                if dist_home < HOME_RADIUS and drone.id not in self.returned_ids:
+                    self.returned_ids.add(drone.id)
+                    progress_term += 1.0
+            else:
+                goal_pos = self._assigned_target_pos(drone.id)
+                if goal_pos is not None:
+                    dist_goal = float(np.linalg.norm(drone.pos - goal_pos))
+                    progress_term += 0.3 / (1.0 + dist_goal)
+        r += progress_term
+        self.reward_components["goal_progress"] += progress_term
+
+        if team_bonus > 0.0:
+            r += team_bonus
+            self.reward_components["team_completion"] += team_bonus
 
         # 2. Soft obstacle proximity penalty (near-obstacle steps != physical collision)
+        obs_prox_pen = 0.0
         for obs in self.obstacles:
             dist = float(np.linalg.norm(drone.pos - obs))
             if dist < OBSTACLE_RADIUS:
                 self.near_obstacle_steps += 1
-                r -= OBSTACLE_PENALTY * (1.0 - dist / OBSTACLE_RADIUS)
+                obs_prox_pen += OBSTACLE_PENALTY * (1.0 - dist / OBSTACLE_RADIUS)
+        r -= obs_prox_pen
+        self.reward_components["obstacle_proximity"] -= obs_prox_pen
 
         # 3. Discrete collision penalty for new physical contacts this step
-        r -= float(self._step_collision_penalties[drone.id])
+        obs_col_pen = float(self._step_obs_penalties[drone.id])
+        drone_col_pen = float(self._step_drone_penalties[drone.id])
+        r -= (obs_col_pen + drone_col_pen)
+        self.reward_components["obstacle_collision"] -= obs_col_pen
+        self.reward_components["drone_collision"] -= drone_col_pen
 
         # 4. Energy consumption penalty (discourages unnecessary thrashing)
-        r -= ENERGY_PENALTY_WEIGHT * step_energy_used
+        eng_pen = ENERGY_PENALTY_WEIGHT * step_energy_used
+        r -= eng_pen
+        self.reward_components["energy_usage"] -= eng_pen
+
+        if terminal_penalty > 0.0:
+            r -= terminal_penalty
+            self.reward_components["terminal_unfinished"] -= terminal_penalty
 
         return float(np.clip(r, -3.0, 8.0))
 
@@ -340,12 +433,15 @@ class SwarmEnv:
     def _finalize_step_contacts(self, step_obs_contacts, step_drone_contacts):
         """Deduplicate sustained contacts across steps and charge discrete penalties."""
         self._step_collision_penalties.fill(0.0)
+        self._step_obs_penalties.fill(0.0)
+        self._step_drone_penalties.fill(0.0)
 
         fresh_obs = step_obs_contacts - self._active_obs_contacts
         for did, _ in fresh_obs:
             self.obstacle_collisions += 1
             self.collision_affected_drones.add(did)
             self._step_collision_penalties[did] += COLLISION_PENALTY
+            self._step_obs_penalties[did] += COLLISION_PENALTY
             self.collision_penalties += COLLISION_PENALTY
 
         fresh_drones = step_drone_contacts - self._active_drone_contacts
@@ -355,6 +451,8 @@ class SwarmEnv:
             self.collision_affected_drones.add(id_b)
             self._step_collision_penalties[id_a] += DRONE_COLLISION_PENALTY
             self._step_collision_penalties[id_b] += DRONE_COLLISION_PENALTY
+            self._step_drone_penalties[id_a] += DRONE_COLLISION_PENALTY
+            self._step_drone_penalties[id_b] += DRONE_COLLISION_PENALTY
             self.collision_penalties += 2.0 * DRONE_COLLISION_PENALTY
 
         self._active_obs_contacts = step_obs_contacts
@@ -370,6 +468,11 @@ class SwarmEnv:
         step_obs_contacts = set()
         step_drone_contacts = set()
         prev_energies = [d.energy for d in self.drones]
+        pre_goal_positions = [self._assigned_target_pos(d.id) for d in self.drones]
+        pre_goal_dists = [
+            float(np.linalg.norm(d.pos - gp)) if (d.alive and gp is not None) else None
+            for d, gp in zip(self.drones, pre_goal_positions)
+        ]
 
         for _ in range(PHYSICS_SUBSTEPS):
             for d, a in zip(self.drones, actions):
@@ -381,18 +484,52 @@ class SwarmEnv:
         self._finalize_step_contacts(step_obs_contacts, step_drone_contacts)
         self._process_target_completions()
 
-        rewards = np.array(
-            [self._reward(d, max(0.0, pe - d.energy)) for d, pe in zip(self.drones, prev_energies)],
-            dtype=np.float32,
-        )
         self.t += 1
         self.terminated = np.array([not d.alive for d in self.drones], dtype=bool)
         self.truncated  = self.t >= MAX_STEPS
         all_dead        = bool(np.all(self.terminated))
         done            = bool(all_dead or self.truncated)
-        self.planner.update(self)
 
         all_obj_done = len(self.global_targets_reached) == len(self.targets) and len(self.targets) > 0
+        team_bonus_each = 0.0
+        if (
+            self.reward_mode == REWARD_MODE_PROGRESS
+            and all_obj_done
+            and not self._team_bonus_awarded
+            and self.team_completion_bonus > 0.0
+        ):
+            self._team_bonus_awarded = True
+            team_bonus_each = self.team_completion_bonus
+
+        terminal_pen_each = 0.0
+        if (
+            self.reward_mode == REWARD_MODE_PROGRESS
+            and done
+            and not all_obj_done
+            and self.terminal_unfinished_penalty > 0.0
+            and len(self.targets) > 0
+        ):
+            unfinished_frac = (len(self.targets) - len(self.global_targets_reached)) / len(self.targets)
+            terminal_pen_each = self.terminal_unfinished_penalty * unfinished_frac
+
+        rewards = np.array(
+            [
+                self._reward(
+                    d,
+                    max(0.0, pe - d.energy),
+                    pre_goal_pos=gp,
+                    pre_goal_dist=gd,
+                    team_bonus=team_bonus_each,
+                    terminal_penalty=terminal_pen_each,
+                )
+                for d, pe, gp, gd in zip(
+                    self.drones, prev_energies, pre_goal_positions, pre_goal_dists
+                )
+            ],
+            dtype=np.float32,
+        )
+        self.planner.update(self)
+
         if all_dead or (self.planner.state.phase is MissionPhase.RETURN and not all_obj_done):
             self.mission_aborted = True
 
@@ -428,4 +565,5 @@ class SwarmEnv:
             "drones_failed": len(self.failed_ids),
             "mission_success": all_obj_done,
             "coordination": unique_cov,
+            "reward_components": dict(self.reward_components),
         }

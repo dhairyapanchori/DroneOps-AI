@@ -7,7 +7,7 @@ import torch
 from core.drone import DIST_SCALE
 from ml.marl.actor import SACActorNet
 from utils.checkpoints import DEFAULT_CHECKPOINT_DIR, load_checkpoints
-from utils.config import ACTION_DIM, NUM_DRONES, STATE_DIM
+from utils.config import ACTION_DIM, NUM_DRONES, STATE_DIM, UNASSIGNED_STANDBY_DAMPING
 
 
 class ObsIdx:
@@ -113,6 +113,7 @@ class SACPolicy:
         self,
         checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
         allow_legacy_physics: bool = False,
+        unassigned_standby: bool | None = None,
     ):
         self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
         info = load_checkpoints(
@@ -122,6 +123,11 @@ class SACPolicy:
         )
         self.metadata = info["metadata"]
         self.is_legacy_physics = info["is_legacy_physics"]
+        self.unassigned_standby = (
+            bool(self.metadata.get("unassigned_standby", False))
+            if unassigned_standby is None
+            else bool(unassigned_standby)
+        )
         self.actor.eval()
 
     def reset(self, seed: int | None = None):
@@ -133,4 +139,12 @@ class SACPolicy:
             actions = self.actor.deterministic(s_t).cpu().numpy().astype(np.float32)
         alive = states[:, ObsIdx.ALIVE] > 0.5
         actions[~alive] = 0.0
+        if self.unassigned_standby:
+            unassigned = alive & (states[:, ObsIdx.GOAL_VALID] < 0.5)
+            if np.any(unassigned):
+                actions[unassigned] = np.clip(
+                    -UNASSIGNED_STANDBY_DAMPING * states[unassigned, ObsIdx.VEL],
+                    -1.0,
+                    1.0,
+                ).astype(np.float32)
         return np.clip(actions, -1.0, 1.0)

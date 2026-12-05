@@ -25,6 +25,7 @@ from utils.checkpoints import (
 )
 from utils.config import (
     ACTION_DIM,
+    ALLOCATOR_MODE_GREEDY,
     BATCH,
     BUFFER_SIZE,
     EVAL_EVERY,
@@ -34,11 +35,13 @@ from utils.config import (
     LR_CRITIC,
     MAX_EPISODES,
     NUM_DRONES,
+    REWARD_MODE_BASELINE,
     REWARD_SCALE,
     SAVE_EVERY,
     STATE_DIM,
     TARGET_ENTROPY,
     TAU,
+    UNASSIGNED_STANDBY_DAMPING,
     VAL_SEEDS,
     WARMUP_STEPS,
 )
@@ -56,16 +59,29 @@ class Trainer:
         seed: int | None = None,
         max_episodes: int | None = None,
         checkpoint_dir: str = DEFAULT_CHECKPOINT_DIR,
+        reward_mode: str = REWARD_MODE_BASELINE,
+        allocator_mode: str = ALLOCATOR_MODE_GREEDY,
+        stagnation_reassign: bool = False,
+        unassigned_standby: bool = False,
     ):
         self.seed = seed
         self.max_episodes = max_episodes if max_episodes is not None else MAX_EPISODES
         self.checkpoint_dir = checkpoint_dir
+        self.reward_mode = reward_mode
+        self.allocator_mode = allocator_mode
+        self.stagnation_reassign = bool(stagnation_reassign)
+        self.unassigned_standby = bool(unassigned_standby)
         if seed is not None:
             random.seed(seed)
             np.random.seed(seed)
             torch.manual_seed(seed)
 
-        self.env = SwarmEnv(seed=seed)
+        self.env = SwarmEnv(
+            seed=seed,
+            reward_mode=self.reward_mode,
+            allocator_mode=self.allocator_mode,
+            stagnation_reassign=self.stagnation_reassign,
+        )
         self.planner = self.env.planner
 
         self.actor = SACActorNet(STATE_DIM, ACTION_DIM)
@@ -149,11 +165,29 @@ class Trainer:
 
         return c_loss.item() / 2, a_loss.item(), self.alpha.item(), alpha_loss.item()
 
+    def _apply_unassigned_standby(self, obs_np: np.ndarray, actions: np.ndarray) -> np.ndarray:
+        if not self.unassigned_standby:
+            return actions
+        alive = obs_np[:, 5] > 0.5
+        unassigned = alive & (obs_np[:, 19] < 0.5)
+        if np.any(unassigned):
+            actions = actions.copy()
+            actions[unassigned] = np.clip(
+                -UNASSIGNED_STANDBY_DAMPING * obs_np[unassigned, 2:4],
+                -1.0,
+                1.0,
+            ).astype(np.float32)
+        return actions
+
     def _validate(self):
         """Evaluate current Actor deterministically on fixed VAL_SEEDS (Phase 3)."""
         actor_was_training = self.actor.training
         self.actor.eval()
-        val_env = SwarmEnv()
+        val_env = SwarmEnv(
+            reward_mode=self.reward_mode,
+            allocator_mode=self.allocator_mode,
+            stagnation_reassign=self.stagnation_reassign,
+        )
         val_env.curriculum_ep = 225
         succs, covs, cols, rews, engs = [], [], [], [], []
         try:
@@ -164,6 +198,7 @@ class Trainer:
                 while not done:
                     with torch.no_grad():
                         a = self.actor.deterministic(torch.FloatTensor(s)).numpy()
+                    a = self._apply_unassigned_standby(s, a)
                     s, r, done = val_env.step(a)
                     ep_r += float(r.mean())
                 m = val_env.episode_metrics()
@@ -229,6 +264,10 @@ class Trainer:
             replay_buffer_items=list(self.buf.buf),
             training_seed=self.seed,
             training_episodes=self.max_episodes,
+            reward_mode=self.reward_mode,
+            allocator_mode=self.allocator_mode,
+            stagnation_reassign=self.stagnation_reassign,
+            unassigned_standby=self.unassigned_standby,
         )
         return latest_dir
 
@@ -318,6 +357,7 @@ class Trainer:
                         a = np.random.uniform(-1, 1, (NUM_DRONES, ACTION_DIM)).astype(np.float32)
                     else:
                         a = self.actor.sample(s_t)[0].numpy()
+                a = self._apply_unassigned_standby(s, a)
 
                 ns, r, done = self.env.step(a)
                 term_arr = self.env.terminated.astype(np.float32)
@@ -401,6 +441,10 @@ class Trainer:
                         self.actor, self.critic,
                         training_seed=self.seed,
                         training_episodes=ep + 1,
+                        reward_mode=self.reward_mode,
+                        allocator_mode=self.allocator_mode,
+                        stagnation_reassign=self.stagnation_reassign,
+                        unassigned_standby=self.unassigned_standby,
                     )
                     print(
                         f"  [Validation] New best snapshot at ep {ep+1}: "
@@ -422,6 +466,10 @@ class Trainer:
             self.actor, self.critic,
             training_seed=self.seed,
             training_episodes=self.max_episodes,
+            reward_mode=self.reward_mode,
+            allocator_mode=self.allocator_mode,
+            stagnation_reassign=self.stagnation_reassign,
+            unassigned_standby=self.unassigned_standby,
         )
         self._save_training_artifacts()
         print(f"Saved best checkpoints + metadata to '{ckpt_dir}/'")

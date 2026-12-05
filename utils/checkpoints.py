@@ -7,6 +7,7 @@ import torch
 
 from utils.config import (
     ACTION_DIM,
+    ALLOCATOR_MODE_GREEDY,
     DRONE_RADIUS,
     MAX_EPISODES,
     MAX_STEPS,
@@ -17,6 +18,7 @@ from utils.config import (
     OBSTACLE_BODY_RADIUS,
     OBSTACLE_RADIUS,
     PHYSICS_VERSION,
+    REWARD_MODE_BASELINE,
     STATE_DIM,
 )
 
@@ -32,14 +34,22 @@ CHECKPOINT_FILES = {
 def current_metadata(
     training_seed: int | None = None,
     training_episodes: int | None = None,
+    reward_mode: str = REWARD_MODE_BASELINE,
+    allocator_mode: str = ALLOCATOR_MODE_GREEDY,
+    stagnation_reassign: bool = False,
+    unassigned_standby: bool = False,
 ) -> dict:
-    """Return architecture, physics, and provenance metadata."""
+    """Return architecture, physics, reward/allocator, and provenance metadata."""
     return {
         "version": 4,
         "model_arch": MODEL_ARCH,
         "obs_schema_version": OBS_SCHEMA_VERSION,
         "mission_planning_mode": MISSION_PLANNING_MODE,
         "physics_version": PHYSICS_VERSION,
+        "reward_mode": reward_mode,
+        "allocator_mode": allocator_mode,
+        "stagnation_reassign": bool(stagnation_reassign),
+        "unassigned_standby": bool(unassigned_standby),
         "num_drones": NUM_DRONES,
         "state_dim": STATE_DIM,
         "action_dim": ACTION_DIM,
@@ -91,6 +101,10 @@ def save_checkpoints(
     critic=None,
     training_seed: int | None = None,
     training_episodes: int | None = None,
+    reward_mode: str = REWARD_MODE_BASELINE,
+    allocator_mode: str = ALLOCATOR_MODE_GREEDY,
+    stagnation_reassign: bool = False,
+    unassigned_standby: bool = False,
 ) -> str:
     """Save Actor (and optional Critic) state dicts plus metadata.json atomically."""
     os.makedirs(checkpoint_dir, exist_ok=True)
@@ -106,6 +120,10 @@ def save_checkpoints(
         current_metadata(
             training_seed=training_seed,
             training_episodes=training_episodes,
+            reward_mode=reward_mode,
+            allocator_mode=allocator_mode,
+            stagnation_reassign=stagnation_reassign,
+            unassigned_standby=unassigned_standby,
         ),
         os.path.join(checkpoint_dir, METADATA_FILENAME),
     )
@@ -210,6 +228,10 @@ def save_training_state(
     replay_buffer_items: list,
     training_seed: int | None = None,
     training_episodes: int | None = None,
+    reward_mode: str = REWARD_MODE_BASELINE,
+    allocator_mode: str = ALLOCATOR_MODE_GREEDY,
+    stagnation_reassign: bool = False,
+    unassigned_standby: bool = False,
 ) -> str:
     """Save full resumable training state atomically (models, targets, optimizers, RNG, replay buffer)."""
     os.makedirs(latest_dir, exist_ok=True)
@@ -219,6 +241,10 @@ def save_training_state(
         current_metadata(
             training_seed=training_seed,
             training_episodes=training_episodes,
+            reward_mode=reward_mode,
+            allocator_mode=allocator_mode,
+            stagnation_reassign=stagnation_reassign,
+            unassigned_standby=unassigned_standby,
         ),
         os.path.join(latest_dir, METADATA_FILENAME),
     )

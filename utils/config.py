@@ -59,3 +59,18 @@ VAL_SEEDS  = [500, 501, 502, 503, 504]
 
 # ── Demo mode ─────────────────────────────────────────────────────────
 DEMO_FAST_CURRICULUM = False
+
+# ── Mission-success improvement options (baseline defaults preserved) ─
+REWARD_MODE_BASELINE = "baseline_proximity_v1"
+REWARD_MODE_PROGRESS = "progress_potential_v1"
+PROGRESS_SHAPING_WEIGHT = 4.0
+TEAM_COMPLETION_BONUS = 1.5
+TERMINAL_UNFINISHED_PENALTY = 0.5
+
+ALLOCATOR_MODE_GREEDY = "greedy_v1"
+ALLOCATOR_MODE_OPTIMAL = "optimal_v1"
+
+STAGNATION_WINDOW = 20
+STAGNATION_MIN_PROGRESS = 0.5
+STAGNATION_COOLDOWN = 15
+UNASSIGNED_STANDBY_DAMPING = 0.5

@@ -42,6 +42,7 @@ Design notes
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -50,9 +51,16 @@ import numpy as np
 from ml.planner.allocation_engine import MultiCriteriaAllocator, TaskAllocationStrategy
 from ml.planner.mission_state import MissionObjective, MissionPhase
 from ml.planner.task import DroneCapacity, DroneStatus, MissionTask, TaskStatus
-from utils.config import (PLANNER_ENGAGE_RADIUS, TASK_ALLOC_W_BATT,
-                          TASK_ALLOC_W_DIST, TASK_ALLOC_W_LOAD,
-                          TASK_LOW_BATTERY)
+from utils.config import (
+    PLANNER_ENGAGE_RADIUS,
+    STAGNATION_COOLDOWN,
+    STAGNATION_MIN_PROGRESS,
+    STAGNATION_WINDOW,
+    TASK_ALLOC_W_BATT,
+    TASK_ALLOC_W_DIST,
+    TASK_ALLOC_W_LOAD,
+    TASK_LOW_BATTERY,
+)
 
 
 # ── Coordination state snapshot ───────────────────────────────────────────────
@@ -97,12 +105,23 @@ class TaskCoordinationEngine:
                      algorithm without changing any other code.
     """
 
-    def __init__(self, allocator: Optional[TaskAllocationStrategy] = None):
+    def __init__(
+        self,
+        allocator: Optional[TaskAllocationStrategy] = None,
+        stagnation_reassign: bool = False,
+        stagnation_window: int = STAGNATION_WINDOW,
+        stagnation_min_progress: float = STAGNATION_MIN_PROGRESS,
+        stagnation_cooldown: int = STAGNATION_COOLDOWN,
+    ):
         self._allocator : TaskAllocationStrategy = allocator or MultiCriteriaAllocator(
             w_dist=TASK_ALLOC_W_DIST,
             w_batt=TASK_ALLOC_W_BATT,
             w_load=TASK_ALLOC_W_LOAD,
         )
+        self.stagnation_reassign = bool(stagnation_reassign)
+        self.stagnation_window = int(stagnation_window)
+        self.stagnation_min_progress = float(stagnation_min_progress)
+        self.stagnation_cooldown = int(stagnation_cooldown)
 
         # Task registry: task_id → MissionTask
         self._tasks      : dict[int, MissionTask] = {}
@@ -112,6 +131,9 @@ class TaskCoordinationEngine:
         self._capacities : dict[int, DroneCapacity] = {}
         # Phase step counter (mirrors planner's _phase_steps)
         self._phase_steps: dict[str, int] = {p.name: 0 for p in MissionPhase}
+        # Stagnation tracking: task_id -> deque of distances; last reassign step
+        self._dist_history: dict[int, deque[float]] = {}
+        self._last_reassign_step: dict[int, int] = {}
 
         self.coordination_state: Optional[CoordinationState] = None
 
@@ -128,6 +150,8 @@ class TaskCoordinationEngine:
         """
         self._tasks.clear()
         self._drone_task.clear()
+        self._dist_history.clear()
+        self._last_reassign_step.clear()
         self._capacities.clear()
         self._phase_steps = {p.name: 0 for p in MissionPhase}
         self.coordination_state = None
@@ -253,6 +277,64 @@ class TaskCoordinationEngine:
                     dist = float(np.linalg.norm(cap.position - task.position))
                     if dist < PLANNER_ENGAGE_RADIUS:
                         task.mark_in_progress()
+
+            # Rule 4 (optional): cooldown-guarded progress-stagnation reassignment
+            if (
+                self.stagnation_reassign
+                and phase in (MissionPhase.SEARCH, MissionPhase.RESCUE)
+                and task.is_active
+                and task.assigned_drone_id is not None
+            ):
+                cur_did = task.assigned_drone_id
+                cap = self._capacities.get(cur_did)
+                if cap is None:
+                    continue
+                dist = float(np.linalg.norm(cap.position - task.position))
+                hist = self._dist_history.setdefault(
+                    task.task_id, deque(maxlen=self.stagnation_window)
+                )
+                hist.append(dist)
+                last_step = self._last_reassign_step.get(task.task_id, -self.stagnation_cooldown)
+                if (
+                    len(hist) == self.stagnation_window
+                    and (step - last_step) >= self.stagnation_cooldown
+                ):
+                    progress = hist[0] - min(hist)
+                    if progress < self.stagnation_min_progress:
+                        cur_score = self._pair_score(task, cap)
+                        best_alt_did = None
+                        best_alt_score = cur_score + 0.05
+                        for did, alt_cap in sorted(self._capacities.items()):
+                            if did == cur_did or not alt_cap.is_available_for_assignment:
+                                continue
+                            alt_score = self._pair_score(task, alt_cap)
+                            if alt_score > best_alt_score:
+                                best_alt_score = alt_score
+                                best_alt_did = did
+                        if best_alt_did is not None:
+                            self._capacities[cur_did].workload = max(
+                                0, self._capacities[cur_did].workload - 1
+                            )
+                            self._capacities[cur_did].status = DroneStatus.AVAILABLE
+                            task.status = TaskStatus.PENDING
+                            task.assigned_drone_id = None
+                            task.assign_to(best_alt_did, step)
+                            self._drone_task[cur_did] = None
+                            self._drone_task[best_alt_did] = task.task_id
+                            self._capacities[best_alt_did].workload += 1
+                            self._capacities[best_alt_did].status = DroneStatus.BUSY
+                            self._dist_history[task.task_id].clear()
+                            self._last_reassign_step[task.task_id] = step
+
+    def _pair_score(self, task: MissionTask, cap: DroneCapacity) -> float:
+        dist = float(np.linalg.norm(task.position - cap.position))
+        prox = 1.0 / (1.0 + dist)
+        return (
+            TASK_ALLOC_W_DIST * prox
+            + TASK_ALLOC_W_BATT * cap.battery
+            - TASK_ALLOC_W_LOAD * cap.workload
+            + 0.1 * task.priority
+        )
 
     # ── Internal: allocation ──────────────────────────────────────────────
 

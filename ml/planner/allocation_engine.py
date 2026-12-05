@@ -201,3 +201,99 @@ class MultiCriteriaAllocator:
             f"w_dist={self.w_dist}, w_batt={self.w_batt}, "
             f"w_load={self.w_load}, w_prio={self.w_prio})"
         )
+
+
+class OptimalOneToOneAllocator:
+    """Exact deterministic 1-to-1 task allocator using exhaustive matching.
+
+    Uses the exact same weighted score matrix as `MultiCriteriaAllocator` and
+    finds the injective task -> drone assignment maximizing total score.
+    With <= 6 drones and <= 3 tasks, exhaustive search evaluates at most
+    6P3 = 120 permutations with zero external dependencies and deterministic
+    lexicographic tie-breaking.
+    """
+
+    def __init__(
+        self,
+        w_dist: float = 1.0,
+        w_batt: float = 0.5,
+        w_load: float = 0.3,
+        w_prio: float = 0.1,
+    ):
+        self.w_dist = float(w_dist)
+        self.w_batt = float(w_batt)
+        self.w_load = float(w_load)
+        self.w_prio = float(w_prio)
+
+    def pair_score(self, task: MissionTask, cap: DroneCapacity) -> float:
+        """Compute deterministic score for a single (task, drone) pair."""
+        dist = float(np.linalg.norm(task.position - cap.position))
+        prox = 1.0 / (1.0 + dist)
+        return (
+            self.w_dist * prox
+            + self.w_batt * cap.battery
+            - self.w_load * cap.workload
+            + self.w_prio * task.priority
+        )
+
+    def allocate(
+        self,
+        tasks: list[MissionTask],
+        capacities: dict[int, DroneCapacity],
+    ) -> dict[int, int | None]:
+        """Return optimal 1-to-1 task_id -> drone_id | None maximizing total score."""
+        if not tasks:
+            return {}
+
+        eligible = {
+            did: cap for did, cap in sorted(capacities.items())
+            if cap.status is not DroneStatus.OFFLINE
+        }
+        result: dict[int, int | None] = {t.task_id: None for t in tasks}
+        if not eligible:
+            return result
+
+        from itertools import combinations, permutations
+
+        tasks_ordered = sorted(tasks, key=lambda t: t.task_id)
+        drone_ids = list(eligible.keys())
+        n_assign = min(len(tasks_ordered), len(drone_ids))
+
+        best_key: tuple[float, tuple[int, ...]] | None = None
+        best_mapping: dict[int, int] = {}
+
+        for task_subset in combinations(range(len(tasks_ordered)), n_assign):
+            for drone_perm in permutations(drone_ids, n_assign):
+                valid = True
+                total_score = 0.0
+                for t_idx, did in zip(task_subset, drone_perm):
+                    t = tasks_ordered[t_idx]
+                    cap = eligible[did]
+                    if (
+                        t.drone_type_required is not None
+                        and t.drone_type_required not in cap.capabilities
+                    ):
+                        valid = False
+                        break
+                    total_score += self.pair_score(t, cap)
+                if not valid:
+                    continue
+                # Deterministic tie-break: higher score first, then smaller drone ID tuple.
+                cand_key = (-round(total_score, 12), tuple(drone_perm))
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_mapping = {
+                        tasks_ordered[t_idx].task_id: did
+                        for t_idx, did in zip(task_subset, drone_perm)
+                    }
+
+        for tid, did in best_mapping.items():
+            result[tid] = did
+        return result
+
+    def __repr__(self) -> str:
+        return (
+            f"OptimalOneToOneAllocator("
+            f"w_dist={self.w_dist}, w_batt={self.w_batt}, "
+            f"w_load={self.w_load}, w_prio={self.w_prio})"
+        )
