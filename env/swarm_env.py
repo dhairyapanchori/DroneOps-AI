@@ -62,6 +62,47 @@ def compute_cpa(pos_a, vel_a, pos_b, vel_b, horizon: float = 2.0) -> tuple[float
     return t_cpa, d_cpa
 
 
+def validate_spawn_geometry(
+    drone_positions: np.ndarray,
+    obstacles: np.ndarray,
+    safety_margin: float = SPAWN_SAFETY_MARGIN,
+) -> tuple[bool, str]:
+    """Validate that initial drone and obstacle placements have no overlaps and stay in bounds."""
+    drone_limit = WORLD_BOUND - DRONE_RADIUS
+    obs_limit = WORLD_BOUND - OBSTACLE_BODY_RADIUS
+    min_drone_dist = 2.0 * DRONE_RADIUS + float(safety_margin)
+    min_obs_dist = DRONE_RADIUS + OBSTACLE_BODY_RADIUS + float(safety_margin)
+    min_obs_obs_dist = 2.0 * OBSTACLE_BODY_RADIUS + float(safety_margin)
+
+    dpos = np.asarray(drone_positions, dtype=np.float64)
+    if dpos.ndim != 2 or dpos.shape[1] != 2:
+        return False, "invalid_drone_shape"
+    if np.any(np.abs(dpos) > drone_limit):
+        return False, "drone_out_of_bounds"
+
+    for i in range(len(dpos)):
+        for j in range(i + 1, len(dpos)):
+            if float(np.linalg.norm(dpos[i] - dpos[j])) < min_drone_dist:
+                return False, "drone_drone_overlap"
+
+    obs = np.asarray(obstacles, dtype=np.float64)
+    if len(obs) > 0:
+        if obs.ndim != 2 or obs.shape[1] != 2:
+            return False, "invalid_obstacle_shape"
+        if np.any(np.abs(obs) > obs_limit):
+            return False, "obstacle_out_of_bounds"
+        for i in range(len(obs)):
+            for j in range(i + 1, len(obs)):
+                if float(np.linalg.norm(obs[i] - obs[j])) < min_obs_obs_dist:
+                    return False, "obstacle_obstacle_overlap"
+        for i in range(len(dpos)):
+            for j in range(len(obs)):
+                if float(np.linalg.norm(dpos[i] - obs[j])) < min_obs_dist:
+                    return False, "drone_obstacle_overlap"
+
+    return True, "ok"
+
+
 class SwarmEnv:
     """Cooperative 2D swarm environment with curriculum-scaled difficulty.
 
@@ -89,6 +130,8 @@ class SwarmEnv:
         obs_cpa_warning_dist: float = OBS_CPA_WARNING_DIST,
         obs_cpa_horizon: float = OBS_CPA_HORIZON,
         obs_cpa_risk_max: float = OBS_CPA_RISK_MAX,
+        spawn_safety_margin: float = SPAWN_SAFETY_MARGIN,
+        spawn_max_attempts: int = SPAWN_MAX_ATTEMPTS,
     ):
         self.rng                    = np.random.default_rng(seed)
         self.reward_mode            = reward_mode
@@ -106,6 +149,12 @@ class SwarmEnv:
         self.obs_cpa_warning_dist   = float(obs_cpa_warning_dist)
         self.obs_cpa_horizon        = float(obs_cpa_horizon)
         self.obs_cpa_risk_max       = float(obs_cpa_risk_max)
+        self.spawn_safety_margin    = float(spawn_safety_margin)
+        self.spawn_max_attempts     = int(spawn_max_attempts)
+        self.last_spawn_attempts    = 0
+        self.last_spawn_rejections  = 0
+        self.total_spawn_attempts   = 0
+        self.total_spawn_rejections = 0
         self.drones                 = [Drone(i) for i in range(NUM_DRONES)]
         self.t                      = 0
         self.curriculum_ep          = 0   # set externally by trainer
@@ -210,30 +259,54 @@ class SwarmEnv:
     # ── Placement ─────────────────────────────────────────────────────
 
     def _place_obstacles(self):
-        """Rejection-sample obstacle centres away from spawn area and each other."""
+        """Rejection-sample obstacle centres away from origin and each other."""
         n = self._n_obstacles()
         if n == 0:
             return np.zeros((0, 2))
         obs, attempts = [], 0
         while len(obs) < n and attempts < 300:
             attempts += 1
-            c = self.rng.uniform(-8, 8, 2)
+            c = self.rng.uniform(-SPAWN_RANGE, SPAWN_RANGE, 2)
             if np.linalg.norm(c) < 4.0:
                 continue
             if any(np.linalg.norm(c - o) < 3.5 for o in obs):
                 continue
             obs.append(c)
-        while len(obs) < n:
-            obs.append(self.rng.uniform(-8, 8, 2))
-        return np.array(obs)
+        if len(obs) < n:
+            return None
+        return np.array(obs, dtype=np.float64)
+
+    def _generate_initial_scenario(self):
+        """Bounded rejection sampling of complete initial drone + obstacle geometry."""
+        for attempt in range(1, self.spawn_max_attempts + 1):
+            obstacles = self._place_obstacles()
+            if obstacles is None:
+                continue
+            drone_positions = self.rng.uniform(-SPAWN_RANGE, SPAWN_RANGE, size=(NUM_DRONES, 2))
+            ok, _ = validate_spawn_geometry(
+                drone_positions,
+                obstacles,
+                safety_margin=self.spawn_safety_margin,
+            )
+            if ok:
+                self.last_spawn_attempts = attempt
+                self.last_spawn_rejections = attempt - 1
+                self.total_spawn_attempts += attempt
+                self.total_spawn_rejections += attempt - 1
+                return drone_positions, obstacles
+        raise RuntimeError(
+            f"Failed to generate a valid initial scenario within {self.spawn_max_attempts} attempts"
+        )
 
     def reset(self, seed=None):
         if seed is not None:
             self.rng = np.random.default_rng(seed)
+        drone_positions, obstacles = self._generate_initial_scenario()
         for d in self.drones:
-            d.reset(rng=self.rng)
+            d.reset(rng=None)
+            d.pos = drone_positions[d.id].copy()
         self.t                      = 0
-        self.obstacles              = self._place_obstacles()
+        self.obstacles              = obstacles
         r                           = self._target_range()
         self.targets                = self.rng.uniform(-r, r, (self._n_targets(), 2))
         self.targets_reached        = set()
@@ -395,12 +468,15 @@ class SwarmEnv:
             self.reward_components["team_completion"] += team_bonus
 
         # 2. Soft obstacle proximity penalty (near-obstacle steps != physical collision)
+        # When predictive obstacle CPA shaping is enabled (Safe-v2), avoid stacking a
+        # second proximity penalty or penalizing drones moving away from obstacles.
         obs_prox_pen = 0.0
         for obs in self.obstacles:
             dist = float(np.linalg.norm(drone.pos - obs))
             if dist < OBSTACLE_RADIUS:
                 self.near_obstacle_steps += 1
-                obs_prox_pen += OBSTACLE_PENALTY * (1.0 - dist / OBSTACLE_RADIUS)
+                if self.obs_cpa_risk_weight <= 0.0:
+                    obs_prox_pen += OBSTACLE_PENALTY * (1.0 - dist / OBSTACLE_RADIUS)
         r -= obs_prox_pen
         self.reward_components["obstacle_proximity"] -= obs_prox_pen
 
@@ -535,15 +611,26 @@ class SwarmEnv:
 
         if self.obs_cpa_risk_weight > 0.0 and len(self.obstacles) > 0:
             zero_vel = np.zeros(2, dtype=np.float64)
+            obs_min_dist = DRONE_RADIUS + OBSTACLE_BODY_RADIUS
+            safe_clearance = max(self.obs_cpa_warning_dist - obs_min_dist, 1e-3)
             for d in alive:
                 for obs in self.obstacles:
                     r_to_obs = obs - d.pos
-                    if float(np.dot(r_to_obs, d.vel)) <= 0.0:
+                    cur_dist = float(np.linalg.norm(r_to_obs))
+                    if cur_dist < 1e-8:
+                        self._step_obs_cpa_risks[d.id] += self.obs_cpa_risk_weight
+                        self.obs_cpa_risk_events += 1
+                        continue
+                    approach_speed = float(np.dot(r_to_obs / cur_dist, d.vel))
+                    if approach_speed <= 0.0:
+                        # Moving away or purely tangential: do not penalize escape/parallel flight.
                         continue
                     _, d_cpa = compute_cpa(d.pos, d.vel, obs, zero_vel, self.obs_cpa_horizon)
-                    if d_cpa < self.obs_cpa_warning_dist:
-                        sev = (self.obs_cpa_warning_dist - d_cpa) / self.obs_cpa_warning_dist
-                        self._step_obs_cpa_risks[d.id] += self.obs_cpa_risk_weight * sev
+                    clearance_cpa = d_cpa - obs_min_dist
+                    if clearance_cpa < safe_clearance:
+                        sev = float(np.clip((safe_clearance - clearance_cpa) / safe_clearance, 0.0, 1.0))
+                        speed_factor = float(np.clip(0.5 + 0.5 * (approach_speed / 3.0), 0.5, 1.0))
+                        self._step_obs_cpa_risks[d.id] += self.obs_cpa_risk_weight * sev * speed_factor
                         self.obs_cpa_risk_events += 1
             np.clip(self._step_obs_cpa_risks, 0.0, self.obs_cpa_risk_max, out=self._step_obs_cpa_risks)
 
